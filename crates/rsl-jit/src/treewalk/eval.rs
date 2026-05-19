@@ -1787,6 +1787,14 @@ impl<'a> TreeWalk<'a> {
             "parse_float" => Ok(self
                 .make_option(s.trim().parse::<f64>().ok().map(Value::Float))),
             "cmp" => Ok(self.make_ordering(s.cmp(str_arg(0)?))),
+            "find" => {
+                let needle = str_arg(0)?;
+                // Report a char index (consistent with `len`), not a byte
+                // offset.
+                Ok(self.make_option(s.find(needle).map(|b| {
+                    Value::Int(s[..b].chars().count() as i64)
+                })))
+            }
             _ => Err(TreeWalkError::Undefined(format!(
                 "no method `{}` on str",
                 method
@@ -2406,6 +2414,45 @@ impl<'a> TreeWalk<'a> {
                         Some(e) => Err(e),
                         None => Ok(Value::Unit),
                     }
+                }
+                "concat" => {
+                    let mut out = items.clone();
+                    match argv.into_iter().next() {
+                        Some(Value::List(other)) | Some(Value::Iter(other)) => {
+                            out.extend(other)
+                        }
+                        Some(other) => {
+                            return Err(TreeWalkError::Type(format!(
+                                "`concat` expects a list, found {}",
+                                other.type_name()
+                            )))
+                        }
+                        None => return Err(arity(1)),
+                    }
+                    Ok(Value::List(out))
+                }
+                "join" => {
+                    let sep = match argv.first() {
+                        Some(Value::Str(s)) => s.clone(),
+                        _ => {
+                            return Err(TreeWalkError::Type(
+                                "`join` expects a str separator".to_string(),
+                            ))
+                        }
+                    };
+                    let mut parts: Vec<String> = Vec::with_capacity(items.len());
+                    for it in items.iter() {
+                        match it {
+                            Value::Str(s) => parts.push(s.clone()),
+                            other => {
+                                return Err(TreeWalkError::Type(format!(
+                                    "`join` expects a list of str, found {}",
+                                    other.type_name()
+                                )))
+                            }
+                        }
+                    }
+                    Ok(Value::Str(parts.join(&sep)))
                 }
                 _ => Err(TreeWalkError::Undefined(format!(
                     "no method `{}` on Vec",

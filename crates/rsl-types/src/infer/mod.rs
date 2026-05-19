@@ -2237,6 +2237,7 @@ impl<'a> InferCx<'a> {
                     self.option_of(Ty::Float(crate::ty::FloatKind::Default)),
                 )),
                 "cmp" => Some((vec![Ty::Str], self.ordering_ty())),
+                "find" => Some((vec![Ty::Str], self.option_of(int.clone()))),
                 _ => None,
             };
             return self.builtin_method_tail(&mname, sig, args, span);
@@ -2329,6 +2330,8 @@ impl<'a> InferCx<'a> {
                     vec![fn_ty(vec![t.clone(), t.clone()], self.ordering_ty())],
                     Ty::Unit,
                 )),
+                "concat" => Some((vec![recv.clone()], recv.clone())),
+                "join" => Some((vec![Ty::Str], Ty::Str)),
                 _ => None,
             };
             return self.builtin_method_tail(&mname, sig, args, span);
