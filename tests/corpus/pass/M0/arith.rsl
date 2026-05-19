@@ -1,0 +1,5 @@
+// M0: arithmetic + let bindings + f-string interpolation.
+let x = 6;
+let y = 7;
+let z = x * y;
+print(f"{x} * {y} = {z}");

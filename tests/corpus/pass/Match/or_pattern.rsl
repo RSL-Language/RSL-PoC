@@ -1,0 +1,12 @@
+// Or-pattern: `1 | 2 | 3` triggers the same arm.
+fn one_to_three(n: Int) -> Bool {
+    match n {
+        1 | 2 | 3 => true,
+        _ => false,
+    }
+}
+
+print(one_to_three(1));
+print(one_to_three(2));
+print(one_to_three(3));
+print(one_to_three(4));

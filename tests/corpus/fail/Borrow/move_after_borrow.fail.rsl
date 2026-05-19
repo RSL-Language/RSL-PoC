@@ -1,0 +1,11 @@
+// E0502: moving `s` while a `&s` is alive is forbidden.
+fn consume(s: str) {
+    print(s);
+}
+
+fn main() {
+    let s: str = "hi";
+    let r = &s;
+    consume(s);
+    print(r);
+}

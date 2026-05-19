@@ -1,0 +1,12 @@
+// Calling `&mut self` method on an immutable binding — E0594.
+struct Counter { value: Int }
+
+impl Counter {
+    fn inc(&mut self) { self.value = self.value + 1; }
+}
+
+fn main() {
+    let c = Counter { value: 0 };
+    c.inc();
+    print(c.value);
+}

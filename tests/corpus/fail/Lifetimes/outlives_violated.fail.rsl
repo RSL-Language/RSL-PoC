@@ -1,0 +1,8 @@
+// E0623: body returns `&'a Int` but signature requires `&'b Int`, and
+// no `where 'a: 'b` clause is declared so the obligation is not
+// satisfied.
+fn bad<'a, 'b>(x: &'a Int, _y: &'b Int) -> &'b Int { x }
+
+let a: Int = 1;
+let b: Int = 2;
+print(bad(&a, &b));

@@ -1,0 +1,5 @@
+// `Pair` declares two type params — `<Int, Int, Int>` should error.
+struct Pair<A, B>(A, B);
+
+let p: Pair<Int, Int, Int> = Pair(1, 2);
+print(p.0);

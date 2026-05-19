@@ -1,0 +1,6 @@
+// Generic tuple struct — fields keep their concrete types.
+struct Pair<A, B>(A, B);
+
+let p = Pair(1, "x");
+print(p.0);
+print(p.1);

@@ -1,0 +1,13 @@
+// `obj.method(args)` also lets you call associated fns through an
+// instance — the receiver value is silently discarded.
+struct Counter { value: Int }
+
+impl Counter {
+    fn zero() -> Counter { Counter { value: 0 } }
+    fn get(self) -> Int { self.value }
+}
+
+let c = Counter { value: 7 };
+print(c.get());
+let z = c.zero();
+print(z.get());

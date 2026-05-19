@@ -1,0 +1,4 @@
+pub fn add(a: Int, b: Int) -> Int { a + b }
+pub fn minus(a: Int, b: Int) -> Int { a - b }
+fn _private() -> Int { 0 }
+pub let SCALE: Int = 100;

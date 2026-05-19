@@ -1,0 +1,6 @@
+// Basic generic function — `T` is inferred per call.
+fn id<T>(x: T) -> T { x }
+
+print(id(7));
+print(id(true));
+print(id("hi"));

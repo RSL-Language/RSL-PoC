@@ -1,0 +1,15 @@
+// M3: struct declaration, literal, field access.
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn distance_sq(p: Point) -> Int {
+    p.x * p.x + p.y * p.y
+}
+
+fn main() {
+    let p = Point { x: 3, y: 4 };
+    let d = distance_sq(p);
+    print(f"distance^2 = {d}");
+}

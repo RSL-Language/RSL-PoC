@@ -1,0 +1,21 @@
+fn main() {
+    let s = "Hello, World";
+    print(s.len());
+    print(s.is_empty());
+    print(s.to_upper());
+    print(s.to_lower());
+    print(s.contains("World"));
+    print(s.starts_with("Hello"));
+    print(s.ends_with("!"));
+    print(s.replace("World", "rsl"));
+    print("ab".repeat(3));
+    print("  trimmed  ".trim());
+    print(s.split(", ").len());
+    print(s.slice(0, 5));
+    print(s.char_at(1));
+    print("123".parse_int());
+    print("nope".parse_int());
+    print("3.5".parse_float());
+    print("hi\nthere".lines().len());
+    print("abc".chars().len());
+}

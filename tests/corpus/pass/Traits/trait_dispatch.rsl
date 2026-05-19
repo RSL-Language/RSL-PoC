@@ -1,0 +1,13 @@
+// Trait + impl-for-Type — dispatch picks the right body.
+trait Show {
+    fn show(self) -> str;
+}
+
+struct Greeting;
+
+impl Show for Greeting {
+    fn show(self) -> str { "hello" }
+}
+
+let g = Greeting;
+print(g.show());

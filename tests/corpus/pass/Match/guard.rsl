@@ -1,0 +1,14 @@
+// Guard syntax: `Pat if guard => body`. Uses the prelude Option<T>.
+fn classify(o: Option<Int>) -> str {
+    match o {
+        Some(x) if x > 0 => "positive",
+        Some(x) if x < 0 => "negative",
+        Some(_) => "zero",
+        None => "missing",
+    }
+}
+
+print(classify(Some(7)));
+print(classify(Some(-3)));
+print(classify(Some(0)));
+print(classify(None));

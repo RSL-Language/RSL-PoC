@@ -1,0 +1,8 @@
+less
+equal
+greater
+[1, 2, 3, 4]
+[4, 3, 2, 1]
+Some(2)
+Some(9)
+less

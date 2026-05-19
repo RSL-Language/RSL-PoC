@@ -1,0 +1,5 @@
+// `str` has no `frobnicate` method.
+fn main() {
+    let s = "hello";
+    print(s.frobnicate());
+}

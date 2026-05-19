@@ -1,0 +1,11 @@
+// E0502: `&s` and `&mut s.x` overlap — parent borrow conflicts with
+// child write borrow.
+struct Pair { x: Int, y: Int }
+
+fn main() {
+    let mut s = Pair { x: 1, y: 2 };
+    let r = &s;
+    let rx = &mut s.x;
+    print(r);
+    print(rx);
+}

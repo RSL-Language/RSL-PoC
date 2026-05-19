@@ -1,0 +1,7 @@
+// A struct with no `impl Hash` cannot be used as a HashMap key.
+struct NoHash { v: Int }
+
+fn main() {
+    let bad = {NoHash { v: 1 }: "x"};
+    print(bad);
+}

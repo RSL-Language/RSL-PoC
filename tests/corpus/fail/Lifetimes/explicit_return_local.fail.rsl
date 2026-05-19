@@ -1,0 +1,7 @@
+// E0597: explicit `return &x` where x is local.
+fn dangling() -> &Int {
+    let x: Int = 1;
+    return &x;
+}
+
+print(dangling());

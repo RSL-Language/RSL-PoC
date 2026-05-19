@@ -1,0 +1,16 @@
+// Tuple struct, unit struct, enum variants (unit + tuple), tuple-field access.
+struct Pair(Int, Int);
+struct Marker;
+
+enum Shape {
+    Circle,
+    Square(Int),
+}
+
+let p = Pair(3, 4);
+let _m = Marker;
+let c = Circle;
+let s = Square(5);
+
+print(p.0);
+print(p.1);

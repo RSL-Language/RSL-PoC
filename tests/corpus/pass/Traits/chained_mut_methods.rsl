@@ -1,0 +1,17 @@
+// Two `&mut self` calls in sequence — each one's mutations are
+// visible to the next.
+struct Pair { a: Int, b: Int }
+
+impl Pair {
+    fn double_a(&mut self) { self.a = self.a * 2; }
+    fn copy_to_b(&mut self) { self.b = self.a; }
+}
+
+fn main() {
+    let mut p = Pair { a: 3, b: 0 };
+    p.double_a();
+    p.copy_to_b();
+    p.double_a();
+    print(p.a);
+    print(p.b);
+}

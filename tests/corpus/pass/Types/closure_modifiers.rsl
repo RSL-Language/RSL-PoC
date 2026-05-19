@@ -1,0 +1,10 @@
+// Closure modifiers — Rust-style. Only `move` is a closure-expression
+// prefix; `mut` lives on the binding (`let mut f = |x| ...`), not on the
+// closure itself.
+let plain = |x| x + 1;
+let owning = move |x| x + 2;
+let mut mu = |x| x + 3;
+mu = |x| x + 4;
+print(plain(10));
+print(owning(10));
+print(mu(10));

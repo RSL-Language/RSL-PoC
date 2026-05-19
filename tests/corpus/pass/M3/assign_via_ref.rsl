@@ -1,0 +1,9 @@
+// Place-based references — `&mut x` points to the cell holding x, so
+// the reference can be passed around and reads through it see live
+// state until the reference's last use (then the borrow ends and the
+// binding can be written again).
+fn main() {
+    let mut x: Int = 1;
+    let r = &mut x;
+    print(r);   // &1 — reads x's cell through the projection chain
+}

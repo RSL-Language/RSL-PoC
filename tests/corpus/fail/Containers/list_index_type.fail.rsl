@@ -1,0 +1,5 @@
+// A list must be indexed by an `Int`, not a string.
+fn main() {
+    let v = [1, 2, 3];
+    print(v["nope"]);
+}

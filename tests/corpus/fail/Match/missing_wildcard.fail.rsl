@@ -1,0 +1,9 @@
+// Integer scrutinee without a wildcard — non-exhaustive.
+fn classify(n: Int) -> str {
+    match n {
+        0 => "zero",
+        1 => "one",
+    }
+}
+
+print(classify(0));

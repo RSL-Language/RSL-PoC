@@ -1,0 +1,23 @@
+// Associated type: `trait T { type Item; }` + `impl T for X { type Item = … }`
+// and `Self.Item` path syntax in the trait signature.
+trait Container {
+    type Item;
+    fn first(self) -> Self.Item;
+}
+
+struct IntBox { value: Int }
+impl Container for IntBox {
+    type Item = Int;
+    fn first(self) -> Int { self.value }
+}
+
+struct StrBox { name: str }
+impl Container for StrBox {
+    type Item = str;
+    fn first(self) -> str { self.name }
+}
+
+let b = IntBox { value: 42 };
+print(b.first());
+let s = StrBox { name: "hello" };
+print(s.first());

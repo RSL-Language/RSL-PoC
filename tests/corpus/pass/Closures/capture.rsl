@@ -1,0 +1,11 @@
+// Closures capture their enclosing scope.
+let base = 100;
+let adder = |x| x + base;
+print(adder(5));
+
+// Inside a function, closures capture the function-local variables.
+fn make_offset(by: Int) -> Int {
+    let f = |x| x + by;
+    f(10)
+}
+print(make_offset(3));

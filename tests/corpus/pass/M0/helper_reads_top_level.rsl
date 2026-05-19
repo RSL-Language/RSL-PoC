@@ -1,0 +1,11 @@
+// A non-`main` function called from `fn main()` also sees module-level
+// bindings — the module env flows down the call chain.
+let scale = 10;
+
+fn scaled(n: Int) -> Int {
+    n * scale
+}
+
+fn main() {
+    print(f"{scaled(3)}");
+}

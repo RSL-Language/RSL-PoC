@@ -1,0 +1,13 @@
+// Generic free type alias: `type Boxed<T> = T;` substitutes the
+// argument at every use site. Exercises the alias-generics path
+// without depending on generic ADT field access (which is a separate
+// pre-existing rsl-types gap).
+type Boxed<T> = T;
+
+fn id_int(x: Boxed<Int>) -> Boxed<Int> { x }
+fn id_str(x: Boxed<str>) -> Boxed<str> { x }
+
+fn main() {
+    print(id_int(7));               // 7
+    print(id_str("alias works"));   // alias works
+}

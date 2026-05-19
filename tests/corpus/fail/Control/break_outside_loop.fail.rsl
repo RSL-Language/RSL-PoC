@@ -1,0 +1,4 @@
+// E0268: `break` outside any loop.
+fn main() {
+    break;
+}

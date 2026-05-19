@@ -1,0 +1,9 @@
+// Explicit lifetime annotation accepted by the parser. Stage E will
+// enforce outlives constraints; here we just verify the surface form
+// parses and type-checks.
+fn first<'a>(x: &'a Int, _y: &'a Int) -> &'a Int { x }
+
+let a: Int = 5;
+let b: Int = 7;
+let r = first(&a, &b);
+print(r);

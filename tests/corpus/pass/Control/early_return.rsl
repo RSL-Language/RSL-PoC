@@ -1,0 +1,16 @@
+// Early `return` from inside a loop short-circuits the function.
+fn first_positive(n: Int) -> Int {
+    let mut i: Int = 0;
+    loop {
+        if i > n {
+            return -1;
+        }
+        if i > 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+}
+
+print(first_positive(10));
+print(first_positive(-1));

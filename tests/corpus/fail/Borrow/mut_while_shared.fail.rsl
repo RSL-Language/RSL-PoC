@@ -1,0 +1,7 @@
+// E0502: can't take `&mut x` while a `&x` already exists.
+fn main() {
+    let x: Int = 7;
+    let r1 = &x;
+    let r2 = &mut x;
+    print(r1);
+}

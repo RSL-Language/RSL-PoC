@@ -1,0 +1,16 @@
+fn main() {
+    let mut v = [1, 2, 3];
+    v.push(4);
+    v[0] = 10;
+    print(v.len());
+    print(v[0]);
+    print(v.get(2));
+    print(v.contains(4));
+    print(v.is_empty());
+    print(v.pop());
+    print(v.first());
+    print(v.last());
+    let empty: [Int] = [];
+    print(empty.len());
+    print(v);
+}

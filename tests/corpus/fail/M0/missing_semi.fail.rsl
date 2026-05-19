@@ -1,0 +1,5 @@
+// Strict-semicolon enforcement: a bare expression statement without `;`
+// followed by another statement is rejected (E0072).
+let x = 1
+let y = 2;
+print(x + y);

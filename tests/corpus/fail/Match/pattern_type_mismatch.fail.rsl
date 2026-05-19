@@ -1,0 +1,14 @@
+// Pattern type mismatch — Some(x) doesn't match an Int scrutinee.
+enum O {
+    Some(Int),
+    None,
+}
+
+fn classify(n: Int) -> Int {
+    match n {
+        Some(x) => x,
+        None => 0,
+    }
+}
+
+print(classify(5));

@@ -1,0 +1,18 @@
+// `&mut self` methods now actually mutate — the receiver cell is shared
+// between the method body and the caller via Value::Ref(cell, …).
+struct Counter { value: Int }
+
+impl Counter {
+    fn inc(&mut self) {
+        self.value = self.value + 1;
+    }
+    fn get(self) -> Int { self.value }
+}
+
+fn main() {
+    let mut c = Counter { value: 0 };
+    c.inc();
+    c.inc();
+    c.inc();
+    print(c.get());
+}

@@ -1,0 +1,2 @@
+// M8: panic("...") aborts execution and exits non-zero.
+panic("nope");

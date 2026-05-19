@@ -1,0 +1,9 @@
+// M0: user-defined function with explicit signature called from main.
+fn square(n: Int) -> Int {
+    n * n
+}
+
+fn main() {
+    let r = square(9);
+    print(f"9 squared is {r}");
+}

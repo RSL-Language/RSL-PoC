@@ -1,0 +1,18 @@
+// Tuple variants + unit variants destructured by match.
+enum Shape {
+    Circle,
+    Square(Int),
+    Rect(Int, Int),
+}
+
+fn area(s: Shape) -> Int {
+    match s {
+        Circle => 0,
+        Square(side) => side * side,
+        Rect(w, h) => w * h,
+    }
+}
+
+print(area(Circle));
+print(area(Square(5)));
+print(area(Rect(3, 4)));

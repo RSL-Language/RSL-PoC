@@ -1,0 +1,5 @@
+// M1: annotation on the let binding is checked against the RHS.
+let x: Int = 100;
+let y: Float = 3.5;
+let label: str = "value";
+print(f"{label}: x={x} y={y}");

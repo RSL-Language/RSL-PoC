@@ -1,0 +1,9 @@
+// Width-typed primitives + char.
+let a: i32 = 10;
+let b: u64 = 99;
+let c: f32 = 1.5;
+let d: char = 'x';
+print(a);
+print(b);
+print(c);
+print(d);

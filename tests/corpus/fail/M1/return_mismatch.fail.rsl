@@ -1,0 +1,9 @@
+// M1: function body's trailing expression must match the declared return type.
+fn answer() -> Int {
+    "forty-two"
+}
+
+fn main() {
+    let a = answer();
+    print(a);
+}

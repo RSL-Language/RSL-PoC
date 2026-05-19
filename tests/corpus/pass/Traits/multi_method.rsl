@@ -1,0 +1,12 @@
+// Multiple methods in one impl block, chained calls.
+struct Counter { value: Int }
+
+impl Counter {
+    fn get(self) -> Int { self.value }
+    fn doubled(self) -> Int { self.value * 2 }
+}
+
+let c = Counter { value: 7 };
+print(c.get());
+let d = Counter { value: 7 };
+print(d.doubled());

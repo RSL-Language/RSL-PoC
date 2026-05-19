@@ -1,0 +1,8 @@
+// Two shared borrows of the same place coexist — legal.
+fn main() {
+    let x: Int = 42;
+    let r1 = &x;
+    let r2 = &x;
+    print(r1);
+    print(r2);
+}

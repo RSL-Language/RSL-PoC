@@ -1,0 +1,13 @@
+// `continue` jumps back to the loop head.
+fn main() {
+    let mut i: Int = 0;
+    let mut acc: Int = 0;
+    while i < 6 {
+        i = i + 1;
+        if i == 3 {
+            continue;
+        }
+        acc = acc + i;
+    }
+    print(acc);
+}

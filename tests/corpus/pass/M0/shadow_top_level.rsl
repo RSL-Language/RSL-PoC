@@ -1,0 +1,11 @@
+// A function-local `let` shadows a module-level binding without affecting
+// the original. After `fn main()` returns, the module-level value is
+// unchanged.
+let n = 100;
+
+fn main() {
+    let n = 7;
+    print(f"local n = {n}");
+}
+
+print(f"module n = {n}");

@@ -1,0 +1,21 @@
+#!rsl/1.0 verified
+@ast-hash      blake3:9774c57b3c462f76e72cd2f3c6d2e6ccc4ecbf58a5f6a2130fd77a9915c267ca
+@checker       rslc/0.1.0
+@checker-pub   ed25519:0ffcf81d8e13ee5538da62b988b1157995c65e8a33b16a5133469692b834eaf5
+@checker-sig   ed25519:3c060d9872d231583beae45096d3aa5517807f6055f8ddf34bb8d32f800321e79a6e25a4e8ae07e51f98ac5634fe3843091bdaea24fe975a86737fad1c2b4103
+---
+// Generic enum + match destructuring.
+enum Either<L, R> {
+    Left(L),
+    Right(R),
+}
+
+fn describe(e: Either<Int, str>) -> str {
+    match e {
+        Left(n) => "left",
+        Right(s) => "right",
+    }
+}
+
+print(describe(Left(7)));
+print(describe(Right("hi")));

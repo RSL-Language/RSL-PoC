@@ -1,0 +1,15 @@
+// Generic Associated Types: trait carries a lifetime-parameterized
+// assoc type; impl binds it to `&'a Int`.
+trait Container {
+    type Item<'a>;
+    fn first<'a>(&'a self) -> Self.Item<'a>;
+}
+
+struct IntBox { value: Int }
+impl Container for IntBox {
+    type Item<'a> = &'a Int;
+    fn first<'a>(&'a self) -> &'a Int { &self.value }
+}
+
+let b = IntBox { value: 42 };
+print(b.first());

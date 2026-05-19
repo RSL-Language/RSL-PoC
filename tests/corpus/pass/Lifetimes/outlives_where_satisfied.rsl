@@ -1,0 +1,5 @@
+// `where 'a: 'b` makes the body's `&'a Int` legal as a `&'b Int`.
+fn coerce<'a, 'b>(x: &'a Int) -> &'b Int where 'a: 'b { x }
+
+let a: Int = 9;
+print(coerce(&a));

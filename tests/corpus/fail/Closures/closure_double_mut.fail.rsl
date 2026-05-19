@@ -1,0 +1,10 @@
+// E0502: two `&mut` captures of the same variable cannot coexist; the
+// second closure construction sees the first's outstanding borrow.
+fn main() {
+    let mut x: Int = 0;
+    let f = || { x = x + 1; };
+    let g = || { x = x + 2; };
+    f();
+    g();
+    print(x);
+}

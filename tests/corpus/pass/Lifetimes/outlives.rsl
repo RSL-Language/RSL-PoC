@@ -1,0 +1,6 @@
+// Explicit outlives bound `'b: 'a` parses and type-checks.
+fn keep<'a, 'b: 'a>(x: &'a Int, _y: &'b Int) -> &'a Int { x }
+
+let a: Int = 1;
+let b: Int = 2;
+print(keep(&a, &b));

@@ -1,0 +1,13 @@
+// Missing the `None` arm — should error with E0004 (non-exhaustive).
+enum O {
+    Some(Int),
+    None,
+}
+
+fn unwrap_or_zero(o: O) -> Int {
+    match o {
+        Some(x) => x,
+    }
+}
+
+print(unwrap_or_zero(Some(7)));

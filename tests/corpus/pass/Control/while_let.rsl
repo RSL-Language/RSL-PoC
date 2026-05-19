@@ -1,0 +1,17 @@
+// `while let PAT = EXPR { body }` desugars to a loop+match+break.
+// Exercises by unwinding an Option chain.
+fn pop(state: Int) -> Option<Int> {
+    if state > 0 {
+        Some(state - 1)
+    } else {
+        None
+    }
+}
+
+fn main() {
+    let mut cur: Option<Int> = Some(3);
+    while let Some(n) = cur {
+        print(n);                 // 3, 2, 1, 0
+        cur = pop(n);
+    }
+}

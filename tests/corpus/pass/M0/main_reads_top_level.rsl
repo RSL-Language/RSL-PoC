@@ -1,0 +1,9 @@
+// `fn main()` reads bindings created at module scope. Module-level state
+// is shared (Python-style); each read clones the value.
+let greeting = "hello";
+let answer = 42;
+print("module loaded");
+
+fn main() {
+    print(f"{greeting}, world ({answer})");
+}

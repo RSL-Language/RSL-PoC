@@ -1,0 +1,22 @@
+// `for i in start..end { body }` desugars to a counter loop with
+// half-open semantics. Inclusive `..=` is supported alongside.
+fn main() {
+    let mut sum: Int = 0;
+    for i in 0..5 {
+        sum = sum + i;
+    }
+    print(sum);          // 0+1+2+3+4 = 10
+
+    let mut sum2: Int = 0;
+    for i in 1..=4 {
+        sum2 = sum2 + i;
+    }
+    print(sum2);         // 1+2+3+4 = 10
+
+    // Empty range produces no iterations.
+    let mut hits: Int = 0;
+    for _i in 5..5 {
+        hits = hits + 1;
+    }
+    print(hits);         // 0
+}

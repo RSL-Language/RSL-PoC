@@ -1,0 +1,5 @@
+step 1: module load begins
+step 2: warmup = 6
+step 3: module load ends
+step 4: main starts
+step 5: main computed 42

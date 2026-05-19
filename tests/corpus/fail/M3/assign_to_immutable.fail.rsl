@@ -1,0 +1,6 @@
+// E0594: can't re-bind an immutable variable.
+fn main() {
+    let x: Int = 1;
+    x = 2;
+    print(x);
+}

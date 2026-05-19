@@ -1,0 +1,2 @@
+// M8: assert(false) panics at runtime, producing a non-zero exit code.
+assert(1 == 2);

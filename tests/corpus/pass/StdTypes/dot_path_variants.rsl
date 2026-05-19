@@ -1,0 +1,39 @@
+// Variant access via `EnumType.Variant` form — both for unit and tuple
+// variants, in expression position and in patterns.
+fn unwrap_or_zero(o: Option<Int>) -> Int {
+    match o {
+        Option.Some(x) => x,
+        Option.None => 0,
+    }
+}
+
+let a: Option<Int> = Option.Some(7);
+let b: Option<Int> = Option.None;
+print(unwrap_or_zero(a));
+print(unwrap_or_zero(b));
+
+// User-defined enum, same syntax.
+enum Shape {
+    Circle,
+    Square(Int),
+}
+
+fn area(s: Shape) -> Int {
+    match s {
+        Shape.Circle => 0,
+        Shape.Square(n) => n * n,
+    }
+}
+
+print(area(Shape.Circle));
+print(area(Shape.Square(5)));
+
+// Result.Ok / Result.Err round-trip.
+fn describe(r: Result<Int, str>) -> str {
+    match r {
+        Result.Ok(_) => "ok",
+        Result.Err(_) => "err",
+    }
+}
+print(describe(Result.Ok(1)));
+print(describe(Result.Err("oops")));

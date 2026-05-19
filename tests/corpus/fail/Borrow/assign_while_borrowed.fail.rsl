@@ -1,0 +1,7 @@
+// E0506: can't assign to `x` while it's borrowed.
+fn main() {
+    let x: Int = 7;
+    let r = &x;
+    x = 2;
+    print(r);
+}

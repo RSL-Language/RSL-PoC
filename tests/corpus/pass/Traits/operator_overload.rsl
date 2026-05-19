@@ -1,0 +1,15 @@
+// `a + b` desugars to `Add::add(a, b)` when `a` is a user ADT and the
+// type's impl provides an `add` method.
+struct V2 { x: Int, y: Int }
+
+impl V2 {
+    fn add(self, rhs: V2) -> V2 {
+        V2 { x: self.x + rhs.x, y: self.y + rhs.y }
+    }
+}
+
+let a = V2 { x: 1, y: 2 };
+let b = V2 { x: 3, y: 4 };
+let c = a + b;
+print(c.x);
+print(c.y);

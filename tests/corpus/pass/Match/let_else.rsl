@@ -1,0 +1,9 @@
+// `let PAT = e else { … };` extracts a value; the else block must diverge.
+fn double_some(o: Option<Int>) -> Int {
+    let Some(x) = o else {
+        panic("expected Some");
+    };
+    x * 2
+}
+
+print(double_some(Some(21)));

@@ -1,0 +1,12 @@
+// Nested destructuring: Some(Pair(a, b)) pulls both fields out at once.
+struct Pair(Int, Int);
+
+fn sum_or_zero(o: Option<Pair>) -> Int {
+    match o {
+        Some(Pair(a, b)) => a + b,
+        None => 0,
+    }
+}
+
+print(sum_or_zero(Some(Pair(7, 8))));
+print(sum_or_zero(None));

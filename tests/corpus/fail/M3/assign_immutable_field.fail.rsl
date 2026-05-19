@@ -1,0 +1,8 @@
+// E0594: can't assign to a field of an immutable binding.
+struct Point { x: Int }
+
+fn main() {
+    let p = Point { x: 1 };
+    p.x = 99;
+    print(p.x);
+}

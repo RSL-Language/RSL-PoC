@@ -1,0 +1,11 @@
+// Elision rule 4: `&self` method returning `&_` ties the return's
+// lifetime to the receiver's. No explicit lifetimes needed.
+struct Holder { val: Int }
+
+impl Holder {
+    fn peek(&self) -> &Int { &self.val }
+}
+
+let h = Holder { val: 42 };
+let r = h.peek();
+print(r);

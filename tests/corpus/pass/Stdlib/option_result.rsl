@@ -1,0 +1,22 @@
+fn main() {
+    let some = [5, 6, 7].iter().find(|x| x > 5);
+    print(some.map(|x| x * 100).unwrap_or(0));
+    print(some.filter(|x| x > 99).unwrap_or(-1));
+    print(some.ok_or("err"));
+    print(some.map_or(0, |x| x + 1));
+    print(some.expect("should be present"));
+
+    let none = [1].iter().find(|x| x > 99);
+    print(none.map(|x| x + 1).unwrap_or(-1));
+    print(none.unwrap_or_else(|| 42));
+
+    let ok: Result<Int, str> = "10".parse_int().ok_or("bad");
+    print(ok.map(|x| x * 2).unwrap_or(0));
+    print(ok.unwrap_or(0));
+    print(ok.ok());
+
+    let err: Result<Int, str> = "xx".parse_int().ok_or("bad");
+    print(err.map_err(|e| e.to_upper()).unwrap_or(-1));
+    print(err.unwrap_err());
+    print(err.err());
+}

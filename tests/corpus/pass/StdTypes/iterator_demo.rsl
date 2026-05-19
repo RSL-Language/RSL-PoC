@@ -1,0 +1,33 @@
+// End-to-end demo exercising Stage 1 (place + cell), Stage 2 (field
+// assignment), Stage 3 (&mut self), Stage 8d (assoc type + Self.Item).
+trait Iterator {
+    type Item;
+    fn next(&mut self) -> Option<Self.Item>;
+}
+
+struct Counter { val: Int, limit: Int }
+
+impl Iterator for Counter {
+    type Item = Int;
+    fn next(&mut self) -> Option<Int> {
+        if self.val < self.limit {
+            let cur = self.val;
+            self.val = self.val + 1;
+            Option.Some(cur)
+        } else {
+            Option.None
+        }
+    }
+}
+
+fn main() {
+    let mut c = Counter { val: 0, limit: 3 };
+    let mut sum: Int = 0;
+    loop {
+        match c.next() {
+            Option.Some(v) => sum = sum + v,
+            Option.None => break,
+        }
+    }
+    print(sum);
+}

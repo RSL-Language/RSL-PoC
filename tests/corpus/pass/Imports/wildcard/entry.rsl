@@ -1,0 +1,5 @@
+from .util import *;
+
+print(add(1, 2));
+print(minus(5, 3));
+print(SCALE);

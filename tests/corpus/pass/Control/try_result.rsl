@@ -1,0 +1,16 @@
+// `expr?` on Result: Ok(v) yields v; Err(e) propagates as `return Err(e);`.
+fn double_ok(r: Result<Int, Int>) -> Result<Int, Int> {
+    let v = r?;
+    Ok(v * 2)
+}
+
+fn main() {
+    match double_ok(Ok(5)) {
+        Ok(n) => print(n),         // 10
+        Err(e) => print(e),
+    }
+    match double_ok(Err(99)) {
+        Ok(n) => print(n),
+        Err(e) => print(e),        // 99 (propagated)
+    }
+}

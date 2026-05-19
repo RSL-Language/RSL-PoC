@@ -1,0 +1,18 @@
+// Top-level uses a struct type; `fn main()` independently uses the same
+// struct type. Demonstrates: struct definitions are visible everywhere,
+// but bindings (`let`) at top-level do NOT leak into `fn main`.
+struct Counter {
+    value: Int,
+}
+
+fn show(c: Counter) -> Int {
+    c.value
+}
+
+let initial = Counter { value: 100 };
+print(f"top-level: {show(initial)}");
+
+fn main() {
+    let next = Counter { value: 42 };
+    print(f"main: {show(next)}");
+}

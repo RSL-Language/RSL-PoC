@@ -1,0 +1,11 @@
+// Two `&mut` borrows of disjoint fields are legal — the borrow checker
+// uses Place-path overlap, so `s.x` and `s.y` are independent.
+struct Pair { x: Int, y: Int }
+
+fn main() {
+    let mut s = Pair { x: 1, y: 2 };
+    let rx = &mut s.x;
+    let ry = &mut s.y;
+    print(rx);
+    print(ry);
+}

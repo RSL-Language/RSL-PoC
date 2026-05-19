@@ -1,0 +1,4 @@
+// M8: assert(true) is a no-op; the rest of the program runs.
+let x = 7;
+assert(x == 7);
+print("ok");

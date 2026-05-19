@@ -1,0 +1,7 @@
+// `fn(Int) -> Int` in type position — closure passes through.
+fn apply(f: fn(Int) -> Int, x: Int) -> Int {
+    f(x)
+}
+
+let double = |x| x + x;
+print(apply(double, 21));

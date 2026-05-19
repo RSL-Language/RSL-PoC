@@ -1,0 +1,16 @@
+// `expr?` on Option: Some(v) yields v; None propagates as `return None;`.
+fn double(o: Option<Int>) -> Option<Int> {
+    let v = o?;
+    Some(v * 2)
+}
+
+fn main() {
+    match double(Some(7)) {
+        Some(n) => print(n),       // 14
+        None => print(0),
+    }
+    match double(None) {
+        Some(n) => print(n),
+        None => print(0),          // 0 (propagated)
+    }
+}

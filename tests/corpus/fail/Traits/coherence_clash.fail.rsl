@@ -1,0 +1,10 @@
+// Two impls of the same trait for the same type — E0119.
+trait T { fn m(self) -> Int; }
+
+struct A;
+
+impl T for A { fn m(self) -> Int { 1 } }
+impl T for A { fn m(self) -> Int { 2 } }
+
+let a = A;
+print(a.m());

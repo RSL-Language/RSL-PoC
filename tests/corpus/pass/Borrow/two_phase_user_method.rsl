@@ -1,0 +1,15 @@
+// Two-phase borrow: `c.bump_by(c.value)` reserves `&mut c` across the
+// arg evaluation while reading `c.value` (shared) inside the arg. This
+// mirrors Rust's `v.push(v.len())` idiom.
+struct Counter { value: Int }
+
+impl Counter {
+    fn bump_by(&mut self, n: Int) { self.value = self.value + n; }
+    fn read(self) -> Int { self.value }
+}
+
+fn main() {
+    let mut c = Counter { value: 5 };
+    c.bump_by(c.value);
+    print(c.read());
+}

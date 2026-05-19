@@ -1,0 +1,15 @@
+// `if let Some(x) = ...` chains using the prelude Option.
+let a = Some(99);
+
+if let Some(x) = a {
+    print(x);
+} else {
+    print(-1);
+}
+
+let b: Option<Int> = None;
+if let Some(x) = b {
+    print(x);
+} else {
+    print(-1);
+}

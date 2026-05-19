@@ -1,0 +1,15 @@
+fn main() {
+    let mut m = {"a": 1};
+    m["b"] = 2;
+    m.insert("c", 3);
+    print(m.len());
+    print(m["a"]);
+    print(m.get("b"));
+    print(m.get("missing"));
+    print(m.contains_key("c"));
+    print(m.contains_key("z"));
+    print(m.remove("a"));
+    print(m.len());
+    let empty: HashMap<str, Int> = {};
+    print(empty.is_empty());
+}

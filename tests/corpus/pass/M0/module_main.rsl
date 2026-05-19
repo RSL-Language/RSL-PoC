@@ -1,0 +1,13 @@
+// Top-level statements run on module load; user `fn main()` runs after,
+// only when the file is the direct entry point (mirrors Python's
+// `if __name__ == "__main__":` pattern).
+print("loading module");
+
+fn helper() -> Int {
+    21
+}
+
+fn main() {
+    let n = helper();
+    print(f"main: n = {n}");
+}

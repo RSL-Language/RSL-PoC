@@ -1,0 +1,37 @@
+fn sum3(v: [Int]) -> Int {
+    match v {
+        [a, b, c] => a + b + c,
+        _ => 0,
+    }
+}
+
+fn main() {
+    print(sum3([1, 2, 3]));
+    print(sum3([1, 2]));
+
+    let w = [10, 20, 30, 40];
+    match w {
+        [head, ..tail] => {
+            print(head);
+            print(tail.len());
+        }
+        _ => print(0),
+    }
+    match w {
+        [a, .., z] => print(a + z),
+        _ => print(0),
+    }
+    match w {
+        [..] => print(999),
+    }
+
+    let m = {"x": 1, "y": 2};
+    match m {
+        {"x": xv, "y": yv} => print(xv + yv),
+        _ => print(0),
+    }
+    match m {
+        {"missing": _} => print(-1),
+        _ => print(0),
+    }
+}

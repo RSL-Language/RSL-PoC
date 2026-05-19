@@ -1,0 +1,10 @@
+// Rebinding the reference releases its prior borrow edges, so a later
+// `&mut x` is legal.
+fn main() {
+    let x: Int = 1;
+    let y: Int = 2;
+    let r = &x;
+    print(r);
+    let r = &y;  // shadowing — releases the prior &x edge
+    print(r);
+}

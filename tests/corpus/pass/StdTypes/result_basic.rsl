@@ -1,0 +1,10 @@
+// Result<T, E> is in the prelude — match on Ok and Err arms.
+fn describe(r: Result<Int, str>) -> str {
+    match r {
+        Ok(_) => "ok",
+        Err(_) => "err",
+    }
+}
+
+print(describe(Ok(7)));
+print(describe(Err("oops")));

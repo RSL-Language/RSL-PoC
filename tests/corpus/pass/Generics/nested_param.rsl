@@ -1,0 +1,7 @@
+// Generic struct in field position — `Wrap<T>` wraps any other type.
+struct Wrap<T>(T);
+
+let w1 = Wrap(42);
+let w2 = Wrap("hello");
+print(w1.0);
+print(w2.0);

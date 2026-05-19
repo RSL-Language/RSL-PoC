@@ -1,0 +1,10 @@
+// Option<T> is in the prelude — no user definition required.
+fn unwrap_or_zero(o: Option<Int>) -> Int {
+    match o {
+        Some(x) => x,
+        None => 0,
+    }
+}
+
+print(unwrap_or_zero(Some(42)));
+print(unwrap_or_zero(None));

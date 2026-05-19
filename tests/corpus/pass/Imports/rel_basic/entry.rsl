@@ -1,0 +1,7 @@
+from .util import { add, GREETING };
+import .util as u
+
+print(GREETING);
+let x = add(2, 3);
+print(f"add(2,3)={x}");
+print(u.add(10, 20));

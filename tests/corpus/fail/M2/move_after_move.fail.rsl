@@ -1,0 +1,11 @@
+// M2: a string is heap-owned. Passing it by value moves it, after which
+// the source binding can no longer be used.
+fn consume(s: str) {
+    print(s);
+}
+
+fn main() {
+    let greeting = "hello";
+    consume(greeting);
+    print(greeting);
+}

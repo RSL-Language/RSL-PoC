@@ -1,0 +1,19 @@
+// GAT with a *type* parameter — `type Pair<U>;` declared per-impl.
+trait WithPair {
+    type Pair<U>;
+    fn wrap<U>(self, other: U) -> Self.Pair<U>;
+}
+
+struct Tag { id: Int }
+struct TagPair { id: Int, extra: Int }
+
+impl WithPair for Tag {
+    type Pair<U> = TagPair;
+    fn wrap<U>(self, _other: U) -> TagPair {
+        TagPair { id: self.id, extra: 0 }
+    }
+}
+
+let t = Tag { id: 7 };
+let p = t.wrap(99);
+print(p.id);

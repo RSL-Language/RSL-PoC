@@ -1,0 +1,4 @@
+// `T` is referenced as a generic param without being declared.
+fn id(x: T) -> T { x }
+
+print(id(5));

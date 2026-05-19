@@ -1,0 +1,13 @@
+// `*expr` reads through a shared or mutable reference.
+fn main() {
+    let x: Int = 42;
+    let r: &Int = &x;
+    let y = *r;
+    print(y);            // 42
+
+    let mut n: Int = 10;
+    let m: &mut Int = &mut n;
+    *m = 99;
+    print(n);            // 99
+    print(*m);           // 99
+}

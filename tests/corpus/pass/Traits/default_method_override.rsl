@@ -1,0 +1,12 @@
+// When the impl provides its own body, it overrides the trait default.
+trait Greet {
+    fn hello(self) -> str { "default hello" }
+}
+
+struct A;
+impl Greet for A {
+    fn hello(self) -> str { "impl says hi" }
+}
+
+let a = A;
+print(a.hello());

@@ -1,0 +1,25 @@
+fn main() {
+    let v = [1, 2, 3, 4, 5];
+    print(v.iter().map(|x| x * 10).collect());
+    print(v.iter().filter(|x| x % 2 == 0).collect());
+    print(v.iter().fold(0, |acc, x| acc + x));
+    print(v.iter().sum());
+    print(v.iter().count());
+    print(v.iter().any(|x| x > 4));
+    print(v.iter().all(|x| x > 0));
+    print(v.iter().find(|x| x > 3));
+    print(v.iter().position(|x| x == 3));
+    print(v.iter().take(2).collect());
+    print(v.iter().skip(3).collect());
+    print(v.iter().rev().collect());
+    print(v.iter().map(|x| x + 1).filter(|x| x > 3).collect());
+    let total = v.iter().map(|x| x * x).fold(0, |a, b| a + b);
+    print(total);
+    for pair in [10, 20].iter().enumerate() {
+        print(pair.0);
+        print(pair.1);
+    }
+    for both in [1, 2].iter().zip([9, 8].iter()) {
+        print(both.0 + both.1);
+    }
+}

@@ -1,0 +1,11 @@
+// A trait method with a default body — impl can leave it un-overridden
+// and the default runs at call time.
+trait Greet {
+    fn hello(self) -> str { "default hello" }
+}
+
+struct A;
+impl Greet for A {}
+
+let a = A;
+print(a.hello());

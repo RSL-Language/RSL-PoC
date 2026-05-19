@@ -1,0 +1,17 @@
+// Top-level statements execute in source order before `fn main()` is called.
+// Demonstrates: ordering, multiple top-level statements, function defined
+// before the top-level block uses it.
+fn double(n: Int) -> Int {
+    n + n
+}
+
+print("step 1: module load begins");
+let warmup = double(3);
+print(f"step 2: warmup = {warmup}");
+print("step 3: module load ends");
+
+fn main() {
+    print("step 4: main starts");
+    let result = double(21);
+    print(f"step 5: main computed {result}");
+}

@@ -1,0 +1,4 @@
+// Calling `id` with mismatched argument counts — generic doesn't help.
+fn id<T>(x: T) -> T { x }
+
+print(id(1, 2));

@@ -1,0 +1,13 @@
+// Non-generic free type alias resolves to its target at every use site.
+type Id = Int;
+type Greeting = str;
+
+fn add_id(a: Id, b: Id) -> Id { a + b }
+
+fn main() {
+    let n: Id = 5;
+    print(add_id(n, 3));        // 8
+
+    let g: Greeting = "hi";
+    print(g);                   // hi
+}

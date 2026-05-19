@@ -1,0 +1,7 @@
+// Single-input elision: `fn id_ref(x: &Int) -> &Int` is shorthand for
+// `fn id_ref<'a>(x: &'a Int) -> &'a Int`.
+fn id_ref(x: &Int) -> &Int { x }
+
+let n: Int = 42;
+let r = id_ref(&n);
+print(r);

@@ -1,0 +1,6 @@
+// `'static` annotation parses and threads through the type signature.
+// Returning a reference traced back to a parameter is legal.
+fn keep_static<'a>(s: &'a str) -> &'a str { s }
+
+let owned: str = "hi";
+print(keep_static(&owned));

@@ -1,0 +1,14 @@
+// Literal arms with a `_` catch-all.
+fn name_of(n: Int) -> str {
+    match n {
+        0 => "zero",
+        1 => "one",
+        2 => "two",
+        _ => "many",
+    }
+}
+
+print(name_of(0));
+print(name_of(1));
+print(name_of(2));
+print(name_of(42));

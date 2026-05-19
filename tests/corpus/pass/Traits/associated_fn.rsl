@@ -1,0 +1,15 @@
+// `StructName.method(args)` calls a `self`-less associated function.
+struct Point { x: Int, y: Int }
+
+impl Point {
+    fn origin() -> Point { Point { x: 0, y: 0 } }
+    fn make(x: Int, y: Int) -> Point { Point { x: x, y: y } }
+    fn norm_sq(self) -> Int { self.x * self.x + self.y * self.y }
+}
+
+let o = Point.origin();
+print(o.x);
+print(o.y);
+
+let p = Point.make(3, 4);
+print(p.norm_sq());

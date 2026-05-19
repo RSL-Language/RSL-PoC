@@ -1,0 +1,9 @@
+// Inherent impl — method dispatch via `obj.method()`.
+struct Point { x: Int, y: Int }
+
+impl Point {
+    fn norm_sq(self) -> Int { self.x * self.x + self.y * self.y }
+}
+
+let p = Point { x: 3, y: 4 };
+print(p.norm_sq());

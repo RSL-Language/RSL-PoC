@@ -1,0 +1,9 @@
+// Passing `&x` to a function doesn't pin x against further shared borrows.
+fn read(r: &Int) -> Int { 0 }
+
+fn main() {
+    let x: Int = 5;
+    let _ = read(&x);
+    let r2 = &x;
+    print(r2);
+}

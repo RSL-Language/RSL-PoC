@@ -1,0 +1,9 @@
+// `StructName.method` is only valid for `self`-less methods. Calling a
+// method that takes `self` this way is an error.
+struct Counter { value: Int }
+
+impl Counter {
+    fn get(self) -> Int { self.value }
+}
+
+print(Counter.get());

@@ -1,0 +1,9 @@
+// M1: calling a 2-arg function with one argument must be rejected.
+fn add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+fn main() {
+    let r = add(1);
+    print(r);
+}

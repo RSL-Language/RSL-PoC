@@ -1,0 +1,5 @@
+// The `filter` closure must return Bool, not Int.
+fn main() {
+    let v = [1, 2, 3];
+    print(v.iter().filter(|x| x + 1).collect());
+}

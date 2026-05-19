@@ -1,0 +1,5 @@
+// M1: `let` infers the type from RHS and from later use.
+let x = 1;
+let y = 2;
+let z = x + y;
+print(f"{x} + {y} = {z}");

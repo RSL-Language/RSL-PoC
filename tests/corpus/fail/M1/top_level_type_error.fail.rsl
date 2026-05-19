@@ -1,0 +1,8 @@
+// Top-level statements participate in the same type check as function
+// bodies — a mismatch here is caught before any code runs, even though
+// `fn main()` itself is well-typed.
+let n: Int = "not an int";
+
+fn main() {
+    print("never runs");
+}

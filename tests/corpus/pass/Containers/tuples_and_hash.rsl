@@ -1,0 +1,27 @@
+struct Point { x: Int, y: Int }
+
+impl Hash for Point {
+    fn hash(&self) -> Int {
+        self.x * 31 + self.y
+    }
+}
+
+fn main() {
+    let t = (1, "hi", true);
+    print(t.0);
+    print(t.1);
+    print(t.2);
+
+    let nested = [(1, 2), (3, 4)];
+    print(nested[1].0);
+    print(nested[0].1);
+
+    let mut grid = HashMap.new();
+    grid.insert(Point { x: 1, y: 2 }, "first");
+    grid.insert(Point { x: 3, y: 4 }, "second");
+    print(grid[Point { x: 1, y: 2 }]);
+    print(grid.contains_key(Point { x: 3, y: 4 }));
+
+    let by_pair = {(0, 0): "origin", (1, 1): "diag"};
+    print(by_pair[(1, 1)]);
+}

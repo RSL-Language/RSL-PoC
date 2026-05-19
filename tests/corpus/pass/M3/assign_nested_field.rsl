@@ -1,0 +1,11 @@
+// Nested field assignment — `s.inner.x = …` walks two projections.
+struct Inner { x: Int }
+struct Outer { inner: Inner, tag: Int }
+
+fn main() {
+    let mut o = Outer { inner: Inner { x: 1 }, tag: 0 };
+    o.inner.x = 42;
+    o.tag = o.inner.x;
+    print(o.inner.x);
+    print(o.tag);
+}

@@ -1,0 +1,8 @@
+// `|x| expr` and `|x| { stmt; }` closure forms.
+let inc = |x| x + 1;
+let inc_block = |x| {
+    let y = x + 1;
+    y
+};
+print(f"inc(4)={inc(4)}");
+print(f"inc_block(4)={inc_block(4)}");

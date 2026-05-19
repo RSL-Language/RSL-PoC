@@ -1,0 +1,31 @@
+// Compound assignment lowers to read-modify-write through the place,
+// covering both bare locals and struct fields.
+struct Counter { n: Int }
+
+fn main() {
+    let mut x: Int = 1;
+    x += 4;
+    x *= 3;
+    x -= 5;
+    x /= 2;
+    print(x);            // 5
+    x %= 3;
+    print(x);            // 2
+    x <<= 2;
+    print(x);            // 8
+    x >>= 1;
+    print(x);            // 4
+    // rsl doesn't have `0b...` literals — these are 0110, 0101, 0001,
+    // 0011 in binary written as their decimal equivalents.
+    let mut y: Int = 6;     // 0b0110
+    y &= 5;                 // 0b0101 → 4
+    print(y);
+    y |= 1;                 // 5
+    print(y);
+    y ^= 3;                 // 6
+    print(y);
+
+    let mut c = Counter { n: 10 };
+    c.n += 5;
+    print(c.n);          // 15
+}

@@ -1,0 +1,4 @@
+// M2: integer values are Copy and can be used multiple times.
+let n = 10;
+let m = n + 1;
+print(f"{n} -> {m}");

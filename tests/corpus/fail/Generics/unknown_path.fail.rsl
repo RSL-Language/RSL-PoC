@@ -1,0 +1,5 @@
+// Generic path refers to an unknown type.
+struct Pair<A, B>(A, B);
+
+let p: Pair<Unknown, Int> = Pair(1, 2);
+print(p.0);

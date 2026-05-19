@@ -1,0 +1,24 @@
+// Trait inheritance: `Greet : Show` requires that any type implementing
+// Greet also implement Show.
+trait Show {
+    fn show(self) -> str;
+}
+
+trait Greet: Show {
+    fn greet(self) -> str;
+}
+
+struct Hi;
+
+impl Show for Hi {
+    fn show(self) -> str { "hi" }
+}
+
+impl Greet for Hi {
+    fn greet(self) -> str { "hello!" }
+}
+
+let h = Hi;
+print(h.greet());
+let h2 = Hi;
+print(h2.show());

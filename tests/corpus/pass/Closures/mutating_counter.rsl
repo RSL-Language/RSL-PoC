@@ -1,0 +1,10 @@
+// Closure captures `c` mutably and mutations are visible to the caller
+// after the closure ends — runtime uses the same ValueCell.
+fn main() {
+    let mut c: Int = 0;
+    let f = || { c = c + 1; };
+    f();
+    f();
+    f();
+    print(c);
+}

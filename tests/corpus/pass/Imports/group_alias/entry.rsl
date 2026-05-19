@@ -1,0 +1,4 @@
+from .util import { add, minus } as math;
+
+print(math.add(10, 5));
+print(math.minus(10, 5));

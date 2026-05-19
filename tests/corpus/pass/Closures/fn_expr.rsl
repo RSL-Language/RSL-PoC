@@ -1,0 +1,10 @@
+// `fn(x) { ... }` and `fn name(x) { ... }` anonymous-fn expression forms.
+let double = fn(x: Int) -> Int {
+    x + x
+};
+print(double(7));
+
+// Named-fn expression invoked immediately. The name is decorative — it
+// only matters for diagnostics — so `pass_through` is local to this site.
+let v = fn pass_through(x: Int) -> Int { x }(99);
+print(v);

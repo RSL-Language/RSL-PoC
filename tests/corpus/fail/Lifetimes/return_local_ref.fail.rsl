@@ -1,0 +1,8 @@
+// E0597: `x` does not live long enough — returning a reference to a
+// function-local binding.
+fn dangling() -> &Int {
+    let x: Int = 42;
+    &x
+}
+
+print(dangling());

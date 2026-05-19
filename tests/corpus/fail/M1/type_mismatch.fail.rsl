@@ -1,0 +1,3 @@
+// M1: assigning a bool to an Int-annotated binding must be rejected.
+let x: Int = true;
+print(x);

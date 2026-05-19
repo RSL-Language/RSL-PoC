@@ -1,0 +1,11 @@
+// `loop { … break v; }` evaluates to the broken-out value.
+fn main() {
+    let mut i: Int = 0;
+    let result = loop {
+        i = i + 1;
+        if i == 5 {
+            break i * 10;
+        }
+    };
+    print(result);
+}

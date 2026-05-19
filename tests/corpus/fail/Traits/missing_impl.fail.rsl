@@ -1,0 +1,5 @@
+// No `m` method on this struct.
+struct A { x: Int }
+
+let a = A { x: 5 };
+print(a.missing_method());

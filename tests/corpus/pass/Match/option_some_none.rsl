@@ -1,0 +1,13 @@
+// `match` on the prelude Option<T> — Some(x) yields x+1, None yields 0.
+let a: Option<Int> = Some(7);
+let b: Option<Int> = None;
+
+fn unwrap_or_zero(o: Option<Int>) -> Int {
+    match o {
+        Some(x) => x + 1,
+        None => 0,
+    }
+}
+
+print(unwrap_or_zero(a));
+print(unwrap_or_zero(b));

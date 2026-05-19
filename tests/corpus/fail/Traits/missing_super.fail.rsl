@@ -1,0 +1,18 @@
+// E0277: implementing `Greet` requires also implementing its super `Show`.
+trait Show {
+    fn show(self) -> str;
+}
+
+trait Greet: Show {
+    fn greet(self) -> str;
+}
+
+struct Hi;
+
+// Missing `impl Show for Hi` — should error.
+impl Greet for Hi {
+    fn greet(self) -> str { "hello!" }
+}
+
+let h = Hi;
+print(h.greet());

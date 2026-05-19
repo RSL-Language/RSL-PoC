@@ -1,0 +1,15 @@
+// Match over a generic enum — pattern binding keeps its concrete type.
+enum Box<T> {
+    Wrap(T),
+    Empty,
+}
+
+fn first_or_zero(b: Box<Int>) -> Int {
+    match b {
+        Wrap(x) => x,
+        Empty => 0,
+    }
+}
+
+print(first_or_zero(Wrap(99)));
+print(first_or_zero(Empty));

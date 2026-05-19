@@ -1,0 +1,22 @@
+fn main() {
+    let v = [1, 2, 3, 4];
+    let mut sum = 0;
+    for x in v {
+        sum = sum + x;
+    }
+    print(sum);
+
+    let m = {"a": 1, "b": 2, "c": 3};
+    let mut total = 0;
+    for (k, val) in m {
+        total = total + val;
+    }
+    print(total);
+
+    for k in m.keys() {
+        print(k);
+    }
+    for value in m.values() {
+        print(value);
+    }
+}

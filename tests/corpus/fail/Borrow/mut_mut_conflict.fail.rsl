@@ -1,0 +1,7 @@
+// E0502: two `&mut x` simultaneously is forbidden.
+fn main() {
+    let x: Int = 7;
+    let r1 = &mut x;
+    let r2 = &mut x;
+    print(r1);
+}

@@ -1,0 +1,4 @@
+// M0: `if` as expression.
+let n = 17;
+let parity = if n % 2 == 0 { "even" } else { "odd" };
+print(f"{n} is {parity}");
