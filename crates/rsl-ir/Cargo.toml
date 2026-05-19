@@ -1,0 +1,20 @@
+[package]
+name = "rsl-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl SSA IR + .rir on-disk format"
+
+[dependencies]
+rsl-syntax.workspace = true
+rsl-types.workspace = true
+rsl-borrow.workspace = true
+rsl-crypto.workspace = true
+ed25519-dalek.workspace = true
+blake3.workspace = true
+bincode.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rand_core.workspace = true

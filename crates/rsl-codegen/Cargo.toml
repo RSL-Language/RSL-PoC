@@ -1,0 +1,12 @@
+[package]
+name = "rsl-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl CheckedAst -> SSA IR lowering"
+
+[dependencies]
+rsl-syntax.workspace = true
+rsl-types.workspace = true
+rsl-borrow.workspace = true
+rsl-ir.workspace = true
