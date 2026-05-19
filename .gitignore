@@ -1,0 +1,30 @@
+# Build output
+/target
+Cargo.lock
+
+# Editor / IDE
+.idea/
+.vscode/
+**/*.rs.bk
+
+# Agent / editor backups
+*.t16bak
+
+# rsl artifacts
+*.rir
+*.rsi
+.insta/
+
+# Node (tree-sitter tooling)
+node_modules/
+
+# Local agent + tooling config
+.claude/
+
+# Runtime logs
+logs/
+
+# OS junk
+.DS_Store
+Thumbs.db
+*~

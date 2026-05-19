@@ -1,0 +1,79 @@
+[workspace]
+members = [
+    "crates/rsl-syntax",
+    "crates/rsl-types",
+    "crates/rsl-borrow",
+    "crates/rsl-ir",
+    "crates/rsl-codegen",
+    "crates/rsl-jit",
+    "crates/rsl-crypto",
+    "crates/rsl-cache",
+    "crates/rsl-pkg",
+    "crates/rsl-core",
+    "crates/rsl_abi",
+    "crates/rsl_abi_derive",
+    "crates/rsl-dylib",
+    "crates/rsl-dylib-fixture",
+    "crates/rsl-dylib-macro-fixture",
+    "crates/rsl-dylib-bad-abi",
+    "std/prelude",
+    "std/option",
+    "std/result",
+    "std/ops",
+    "std/iter",
+    "std/fmt",
+    "std/hash",
+    "std/cmp",
+    "bins/rslc",
+    "bins/rsl",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ariadne = "0.4"
+blake3 = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+bincode = { version = "1.3" }
+serde = { version = "1", features = ["derive"] }
+string-interner = "0.17"
+clap = { version = "4", features = ["derive"] }
+fs2 = "0.4"
+thiserror = "1"
+anyhow = "1"
+toml = "0.8"
+toml_edit = "0.22"
+flate2 = "1"
+tar = "0.4"
+linkme = "0.3"
+libloading = "0.8"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+
+rsl-syntax = { path = "crates/rsl-syntax" }
+rsl_abi   = { path = "crates/rsl_abi" }
+rsl_abi_derive = { path = "crates/rsl_abi_derive" }
+rsl-dylib = { path = "crates/rsl-dylib" }
+rsl-types  = { path = "crates/rsl-types" }
+rsl-borrow = { path = "crates/rsl-borrow" }
+rsl-ir     = { path = "crates/rsl-ir" }
+rsl-codegen = { path = "crates/rsl-codegen" }
+rsl-jit    = { path = "crates/rsl-jit" }
+rsl-crypto = { path = "crates/rsl-crypto" }
+rsl-cache  = { path = "crates/rsl-cache" }
+rsl-pkg    = { path = "crates/rsl-pkg" }
+rsl-core   = { path = "crates/rsl-core" }
+
+[profile.dev]
+opt-level = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
