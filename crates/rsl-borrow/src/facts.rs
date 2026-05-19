@@ -151,18 +151,20 @@ impl Points {
 
 // ---- per-body fact builder ------------------------------------------------
 
-struct Access {
+/// `place` borrows from the `Body` being analysed — it lives at least as
+/// long as `analyze_body`, so no clone is needed.
+struct Access<'a> {
     point: Point,
-    place: Place,
+    place: &'a Place,
     kind: AccessKind,
     /// The loan this access *issues*, if it is a borrow — so a loan does
     /// not invalidate itself.
     own_loan: Option<usize>,
 }
 
-struct LoanFact {
+struct LoanFact<'a> {
     id: usize,
-    place: Place,
+    place: &'a Place,
     kind: BorrowKind,
     region: Region,
     issue: Point,
@@ -244,7 +246,7 @@ fn analyze_body(
             if a.own_loan == Some(lf.id) {
                 continue; // a loan never invalidates itself
             }
-            if !lf.place.overlaps(&a.place) {
+            if !lf.place.overlaps(a.place) {
                 continue;
             }
             let loan_excl =
@@ -302,8 +304,14 @@ fn analyze_body(
                     if let Some(src) = operand_place(op) {
                         let d = dest.root();
                         let s = src.root();
-                        let srcs = local_regions[s].clone();
-                        for r in srcs {
+                        if d == s {
+                            continue;
+                        }
+                        // `Region` is `Copy`; index `[s]` by position so no
+                        // clone of the source vector is needed.
+                        let n = local_regions[s].len();
+                        for i in 0..n {
+                            let r = local_regions[s][i];
                             if !local_regions[d].contains(&r) {
                                 local_regions[d].push(r);
                                 changed = true;
@@ -371,11 +379,11 @@ fn successors(t: &Terminator) -> Vec<usize> {
     }
 }
 
-fn visit_statement(
-    stmt: &Statement,
+fn visit_statement<'a>(
+    stmt: &'a Statement,
     mid: Point,
-    loans: &mut Vec<LoanFact>,
-    accesses: &mut Vec<Access>,
+    loans: &mut Vec<LoanFact<'a>>,
+    accesses: &mut Vec<Access<'a>>,
     facts: &mut AllFacts<RslFacts>,
 ) {
     match &stmt.kind {
@@ -383,7 +391,7 @@ fn visit_statement(
             // Destination is written.
             accesses.push(Access {
                 point: mid,
-                place: dest.clone(),
+                place: dest,
                 kind: AccessKind::Write,
                 own_loan: None,
             });
@@ -400,7 +408,7 @@ fn visit_statement(
         StatementKind::FakeRead(p) => {
             accesses.push(Access {
                 point: mid,
-                place: p.clone(),
+                place: p,
                 kind: AccessKind::Read,
                 own_loan: None,
             });
@@ -408,11 +416,11 @@ fn visit_statement(
     }
 }
 
-fn visit_terminator(
-    t: &Terminator,
+fn visit_terminator<'a>(
+    t: &'a Terminator,
     mid: Point,
-    loans: &mut Vec<LoanFact>,
-    accesses: &mut Vec<Access>,
+    loans: &mut Vec<LoanFact<'a>>,
+    accesses: &mut Vec<Access<'a>>,
     facts: &mut AllFacts<RslFacts>,
 ) {
     match t {
@@ -426,7 +434,7 @@ fn visit_terminator(
             }
             accesses.push(Access {
                 point: mid,
-                place: destination.clone(),
+                place: destination,
                 kind: AccessKind::Write,
                 own_loan: None,
             });
@@ -434,7 +442,7 @@ fn visit_terminator(
             if let Some(sb) = self_borrow {
                 loans.push(LoanFact {
                     id: sb.loan,
-                    place: sb.place.clone(),
+                    place: &sb.place,
                     kind: sb.kind,
                     region: sb.region,
                     issue: mid,
@@ -442,7 +450,7 @@ fn visit_terminator(
                 });
                 accesses.push(Access {
                     point: mid,
-                    place: sb.place.clone(),
+                    place: &sb.place,
                     kind: AccessKind::Borrow(sb.kind),
                     own_loan: Some(sb.loan),
                 });
@@ -452,12 +460,12 @@ fn visit_terminator(
     }
 }
 
-fn visit_rvalue(
-    rv: &Rvalue,
+fn visit_rvalue<'a>(
+    rv: &'a Rvalue,
     mid: Point,
     span: Span,
-    loans: &mut Vec<LoanFact>,
-    accesses: &mut Vec<Access>,
+    loans: &mut Vec<LoanFact<'a>>,
+    accesses: &mut Vec<Access<'a>>,
     facts: &mut AllFacts<RslFacts>,
 ) {
     match rv {
@@ -465,7 +473,7 @@ fn visit_rvalue(
         Rvalue::Ref { region, kind, place, loan } => {
             loans.push(LoanFact {
                 id: *loan,
-                place: place.clone(),
+                place,
                 kind: *kind,
                 region: *region,
                 issue: mid,
@@ -473,7 +481,7 @@ fn visit_rvalue(
             });
             accesses.push(Access {
                 point: mid,
-                place: place.clone(),
+                place,
                 kind: AccessKind::Borrow(*kind),
                 own_loan: Some(*loan),
             });
@@ -484,7 +492,7 @@ fn visit_rvalue(
                     CaptureOp::ByRef { region, kind, place, loan } => {
                         loans.push(LoanFact {
                             id: *loan,
-                            place: place.clone(),
+                            place,
                             kind: *kind,
                             region: *region,
                             issue: mid,
@@ -492,7 +500,7 @@ fn visit_rvalue(
                         });
                         accesses.push(Access {
                             point: mid,
-                            place: place.clone(),
+                            place,
                             kind: AccessKind::Borrow(*kind),
                             own_loan: Some(*loan),
                         });
@@ -500,7 +508,7 @@ fn visit_rvalue(
                     CaptureOp::ByMove(place) => {
                         accesses.push(Access {
                             point: mid,
-                            place: place.clone(),
+                            place,
                             kind: AccessKind::Move,
                             own_loan: None,
                         });
@@ -524,10 +532,10 @@ fn visit_rvalue(
     }
 }
 
-fn visit_operand(
-    op: &crate::mir::Operand,
+fn visit_operand<'a>(
+    op: &'a crate::mir::Operand,
     mid: Point,
-    accesses: &mut Vec<Access>,
+    accesses: &mut Vec<Access<'a>>,
     facts: &mut AllFacts<RslFacts>,
 ) {
     use crate::mir::Operand;
@@ -535,7 +543,7 @@ fn visit_operand(
         Operand::Copy(p) => {
             accesses.push(Access {
                 point: mid,
-                place: p.clone(),
+                place: p,
                 kind: AccessKind::Read,
                 own_loan: None,
             });
@@ -545,7 +553,7 @@ fn visit_operand(
         Operand::Move(p) => {
             accesses.push(Access {
                 point: mid,
-                place: p.clone(),
+                place: p,
                 kind: AccessKind::Move,
                 own_loan: None,
             });

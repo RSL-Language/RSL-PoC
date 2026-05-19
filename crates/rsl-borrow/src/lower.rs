@@ -122,12 +122,14 @@ impl<'a> Lowerer<'a> {
         // Parameters / upvars.
         for (name, nty) in params {
             let ty = self.resolve_nodety(nty);
+            let regions = regions_in_ty(&ty);
+            let needs_drop = self.needs_drop(&ty);
             let local = fl.locals.len();
             fl.locals.push(LocalDecl {
                 source: Some(*name),
-                ty: ty.clone(),
-                regions: regions_in_ty(&ty),
-                needs_drop: self.needs_drop(&ty),
+                ty,
+                regions,
+                needs_drop,
                 is_mutable: true,
                 span,
             });
@@ -162,7 +164,8 @@ impl<'a> Lowerer<'a> {
             StmtKind::Let { name, mutable, value, .. } => {
                 let rv = self.lower_expr(fl, value);
                 let ty = self.node_ty(value.id);
-                let local = fl.declare(*name, ty.clone(), self.needs_drop(&ty), *mutable, s.span);
+                let needs_drop = self.needs_drop(&ty);
+                let local = fl.declare(*name, ty, needs_drop, *mutable, s.span);
                 fl.push(StatementKind::StorageLive(local), s.span);
                 fl.push_assign(Place::Local(local), Rvalue::Use(rv), s.span);
             }
@@ -591,8 +594,7 @@ impl<'a> Lowerer<'a> {
     fn bind_pattern(&mut self, fl: &mut FnLower, pat: &Pattern, scrut: Local, span: Span) {
         let mut names: Vec<(SymbolId, bool)> = Vec::new();
         collect_pattern_bindings(pat, &mut names);
-        let scrut_ty = fl.locals[scrut].ty.clone();
-        let owned = self.is_owned(&scrut_ty);
+        let owned = self.is_owned(&fl.locals[scrut].ty);
         for (name, mutable) in names {
             let ty = Ty::Unit; // binding types are not needed for borrow facts
             let local = fl.declare(name, ty, owned, mutable, span);
@@ -653,10 +655,9 @@ impl<'a> Lowerer<'a> {
                 return None;
             }
         };
-        let recv_ty = self.node_ty(receiver.id);
-        let underlying = match &recv_ty {
-            Ty::Ref { inner, .. } => (**inner).clone(),
-            other => other.clone(),
+        let underlying = match self.node_ty(receiver.id) {
+            Ty::Ref { inner, .. } => *inner,
+            other => other,
         };
         let self_kind = method_resolve::resolve(self.defs, &underlying, method)
             .and_then(|r| r.signature(self.defs))
@@ -728,8 +729,18 @@ impl<'a> Lowerer<'a> {
         for p in params {
             upvars.push((p.name, NodeTy::Node(p.id)));
         }
-        let body_block = wrap_expr_as_block(body);
-        let body_id = self.lower_body(BodyKind::Closure, &upvars, &body_block, e.span);
+        // A block-bodied closure lowers its block directly; only a
+        // bare-expression body needs a synthesized wrapper block.
+        let synth;
+        let body_block: &Block = match &body.kind {
+            ExprKind::Block(b) => b,
+            _ => {
+                synth = wrap_expr_as_block(body);
+                &synth
+            }
+        };
+        let body_id =
+            self.lower_body(BodyKind::Closure, &upvars, body_block, e.span);
         let t = fl.temp(self.node_ty(e.id), e.span);
         // The closure local carries every capture region.
         fl.locals[t].regions.extend(cap_regions);
@@ -1121,16 +1132,14 @@ fn walk_regions(ty: &Ty, out: &mut Vec<Region>) {
     }
 }
 
-/// Wrap a closure-body expression in a synthetic `Block` so `lower_body`
-/// can lower it uniformly.
+/// Wrap a bare (non-block) closure-body expression in a synthetic `Block`
+/// so `lower_body` can lower it uniformly. Block-bodied closures pass
+/// their block directly and never reach here.
 fn wrap_expr_as_block(e: &Expr) -> Block {
-    match &e.kind {
-        ExprKind::Block(b) => b.clone(),
-        _ => Block {
-            id: e.id,
-            stmts: Vec::new(),
-            trailing: Some(Box::new(e.clone())),
-            span: e.span,
-        },
+    Block {
+        id: e.id,
+        stmts: Vec::new(),
+        trailing: Some(Box::new(e.clone())),
+        span: e.span,
     }
 }
