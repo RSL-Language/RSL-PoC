@@ -1,0 +1,19 @@
+[package]
+name = "rsl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl package manager CLI (M6 stub)"
+
+[[bin]]
+name = "rsl"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+anyhow.workspace = true
+rsl-core.workspace = true
+rsl-pkg.workspace = true
+rsl-crypto.workspace = true
+rsl-syntax.workspace = true
+toml_edit.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "rslc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl compiler/runner (analogous to rustc)"
+
+[[bin]]
+name = "rslc"
+path = "src/main.rs"
+
+[dependencies]
+rsl-core.workspace = true
+clap.workspace = true
+anyhow.workspace = true
