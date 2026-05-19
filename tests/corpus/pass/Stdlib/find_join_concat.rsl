@@ -1,0 +1,19 @@
+fn main() {
+    // str.find — char index, Option
+    print("hello world".find("world"));
+    print("hello world".find("o"));
+    print("hello".find("zzz"));
+    print("".find("x"));
+
+    // [str].join
+    print(["a", "b", "c"].join("-"));
+    print(["solo"].join(", "));
+    let empty: [str] = [];
+    print(empty.join(","));
+
+    // Vec.concat
+    print([1, 2].concat([3, 4]));
+    print([1].concat([]));
+    let words = ["x", "y"].concat(["z"]);
+    print(words.join("/"));
+}
