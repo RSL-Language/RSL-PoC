@@ -1,0 +1,11 @@
+[package]
+name = "rsl-borrow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl ownership + Polonius borrow checker"
+
+[dependencies]
+rsl-syntax.workspace = true
+rsl-types.workspace = true
+thiserror.workspace = true

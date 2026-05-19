@@ -1,0 +1,10 @@
+[package]
+name = "rsl-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl type system: inference, trait solver"
+
+[dependencies]
+rsl-syntax.workspace = true
+thiserror.workspace = true
