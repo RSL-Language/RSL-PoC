@@ -2397,6 +2397,8 @@ impl<'a> InferCx<'a> {
                     vec![fn_ty(vec![], opt_t.clone())],
                     opt_t.clone(),
                 )),
+                "unwrap" => Some((vec![], t.clone())),
+                "unwrap_or" => Some((vec![t.clone()], t.clone())),
                 "unwrap_or_else" => {
                     Some((vec![fn_ty(vec![], t.clone())], t.clone()))
                 }
@@ -2405,6 +2407,7 @@ impl<'a> InferCx<'a> {
                     opt_t.clone(),
                 )),
                 "expect" => Some((vec![Ty::Str], t.clone())),
+                "is_some" | "is_none" => Some((vec![], Ty::Bool)),
                 "ok_or" => {
                     Some((vec![e.clone()], self.result_of(t.clone(), e.clone())))
                 }
@@ -2441,12 +2444,14 @@ impl<'a> InferCx<'a> {
                     )],
                     self.result_of(t.clone(), f.clone()),
                 )),
+                "unwrap" => Some((vec![], t.clone())),
                 "unwrap_or" => Some((vec![t.clone()], t.clone())),
                 "unwrap_or_else" => {
                     Some((vec![fn_ty(vec![e.clone()], t.clone())], t.clone()))
                 }
                 "expect" => Some((vec![Ty::Str], t.clone())),
                 "unwrap_err" => Some((vec![], e.clone())),
+                "is_ok" | "is_err" => Some((vec![], Ty::Bool)),
                 "ok" => Some((vec![], self.option_of(t.clone()))),
                 "err" => Some((vec![], self.option_of(e.clone()))),
                 _ => None,
