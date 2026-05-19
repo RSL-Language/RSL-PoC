@@ -24,6 +24,8 @@ members = [
     "std/fmt",
     "std/hash",
     "std/cmp",
+    "std/io",
+    "std/fs",
     "bins/rslc",
     "bins/rsl",
 ]

@@ -1,0 +1,25 @@
+// std.io: an in-memory Cursor exercising the Read / Write / Seek / BufRead
+// surface, plus the Error type.
+from std.io import { Cursor, SeekFrom, Error, ErrorKind };
+
+fn main() {
+    // BufRead: line-by-line over a text cursor.
+    let mut cur = Cursor.from_str("alpha\nbeta\n");
+    print(cur.read_line().unwrap());
+    print(cur.read_to_string().unwrap());
+
+    // Read: byte API.
+    let mut bc = Cursor.of_bytes([1, 2, 3, 4]);
+    print(bc.read(2).unwrap());
+    print(bc.read_to_end().unwrap());
+
+    // Write + Seek round-trip.
+    let mut w = Cursor.new();
+    w.write_str("rsl-io");
+    w.seek(SeekFrom.Start(0));
+    print(w.read_to_string().unwrap());
+
+    // Error surface.
+    let e = Error.new(ErrorKind.NotFound, "no such file");
+    print(e.to_string());
+}

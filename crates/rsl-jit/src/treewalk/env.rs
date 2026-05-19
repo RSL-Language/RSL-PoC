@@ -7,13 +7,16 @@
 
 use std::collections::HashMap;
 
+use indexmap::IndexMap;
 use rsl_syntax::SymbolId;
 
 use super::value::{cell, cell_read, cell_write, Value, ValueCell};
 
+/// A lexical scope. Bindings are kept in insertion order (`IndexMap`) so
+/// scope-exit drop-glue can run destructors in reverse declaration order.
 #[derive(Default, Clone)]
 pub struct Scope {
-    bindings: HashMap<SymbolId, ValueCell>,
+    bindings: IndexMap<SymbolId, ValueCell>,
 }
 
 pub struct Env {
@@ -29,7 +32,7 @@ impl Env {
     /// evaluated top-level bindings. Functions called with this env can
     /// read those bindings transparently.
     pub fn with_module(module: HashMap<SymbolId, ValueCell>) -> Self {
-        Self { scopes: vec![Scope { bindings: module }] }
+        Self { scopes: vec![Scope { bindings: module.into_iter().collect() }] }
     }
 
     /// Snapshot the bottom (module) scope — clones the cell Rcs so the
@@ -37,7 +40,10 @@ impl Env {
     /// top-level statements so subsequent function calls can be primed
     /// with the same module state.
     pub fn module_snapshot(&self) -> HashMap<SymbolId, ValueCell> {
-        self.scopes.first().map(|s| s.bindings.clone()).unwrap_or_default()
+        self.scopes
+            .first()
+            .map(|s| s.bindings.iter().map(|(k, v)| (*k, v.clone())).collect())
+            .unwrap_or_default()
     }
 
     /// Flatten every scope into a single bindings map (Rc-aliased). Used
@@ -63,24 +69,39 @@ impl Env {
         assert!(!self.scopes.is_empty(), "popped global scope");
     }
 
-    pub fn bind(&mut self, name: SymbolId, value: Value) {
-        self.scopes
-            .last_mut()
-            .expect("at least one scope")
-            .bindings
-            .insert(name, cell(value));
+    /// Pop the innermost scope and return its bindings in **reverse**
+    /// insertion order — the order destructors must run in. Used by the
+    /// scope-exit drop-glue.
+    pub fn drain_scope(&mut self) -> Vec<(SymbolId, ValueCell)> {
+        let scope = self.scopes.pop().expect("at least one scope");
+        assert!(!self.scopes.is_empty(), "popped global scope");
+        let mut pairs: Vec<(SymbolId, ValueCell)> = scope.bindings.into_iter().collect();
+        pairs.reverse();
+        pairs
+    }
+
+    /// Bind `name` to a fresh cell. Returns the cell it displaced if
+    /// `name` was already bound in the innermost scope (a `let` shadow) —
+    /// the caller runs drop-glue on it.
+    pub fn bind(&mut self, name: SymbolId, value: Value) -> Option<ValueCell> {
+        self.bind_cell(name, cell(value))
     }
 
     /// Bind an existing cell directly — used when method dispatch passes
     /// `self` as a `Value::Ref { cell, .. }` and we want the method body
     /// to see the same backing cell, or when pattern destructuring keeps
     /// sub-cells.
-    pub fn bind_cell(&mut self, name: SymbolId, cell: ValueCell) {
-        self.scopes
+    pub fn bind_cell(&mut self, name: SymbolId, cell: ValueCell) -> Option<ValueCell> {
+        let bindings = &mut self
+            .scopes
             .last_mut()
             .expect("at least one scope")
-            .bindings
-            .insert(name, cell);
+            .bindings;
+        // Shadowing within the same scope: move the name to the end so it
+        // drops in its new declaration position, not the original one.
+        let displaced = bindings.shift_remove(&name);
+        bindings.insert(name, cell);
+        displaced
     }
 
     /// Read the value at `name`, cloning out of its cell.
@@ -114,5 +135,17 @@ impl Env {
             }
         }
         false
+    }
+
+    /// Overwrite `name`'s innermost binding with the `Moved` tombstone.
+    /// Called after an affine value is moved out of `name` so scope-exit
+    /// drop-glue skips it — the destructor runs on the new owner instead.
+    pub fn tombstone(&mut self, name: SymbolId) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(c) = scope.bindings.get(&name) {
+                cell_write(c, Value::Moved);
+                return;
+            }
+        }
     }
 }

@@ -1,0 +1,14 @@
+[package]
+name = "std-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl std.fs: File with RAII Drop, plus filesystem helpers"
+
+[lib]
+name = "std_fs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rsl_abi.workspace = true
+rsl_abi_derive.workspace = true

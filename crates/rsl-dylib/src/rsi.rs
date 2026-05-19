@@ -34,6 +34,15 @@ pub fn synthesize_rsl_source(root: &RootModule) -> String {
     // Anchoring comment so dump-the-source debugging is easier to spot.
     out.push_str("// synthesized from rsl dylib RootModule\n");
 
+    // Re-emit the crate's declared imports so a dylib that depends on a
+    // non-prelude module (e.g. `std.fs` → `std.io`) can name that module's
+    // types/traits when its own synthesized source is type-checked.
+    for imp in root.imports.as_slice() {
+        out.push_str("import ");
+        out.push_str(imp.as_str());
+        out.push_str(";\n");
+    }
+
     for td in root.types.as_slice() {
         render_type(&mut out, td);
     }

@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashMap as StdHashMap;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use rsl_syntax::ast::{
@@ -18,7 +19,7 @@ use rsl_syntax::{ModuleId, SymbolId, Symbols};
 use thiserror::Error;
 
 use super::env::Env;
-use super::value::{ClosureValue, Value};
+use super::value::{ClosureValue, EnumPayload, Value};
 
 /// Pre-interned identifiers for built-in functions, supplied by the caller.
 pub struct TreeWalkBuiltins {
@@ -134,6 +135,14 @@ pub struct TreeWalk<'a> {
     builtin_panic: SymbolId,
     builtin_assert: SymbolId,
     builtin_format: SymbolId,
+    /// Interned `"drop"` — the `Drop` trait method. `None` if no module
+    /// ever referenced it.
+    drop_sym: Option<SymbolId>,
+    /// Type-name symbols of every ADT that carries a `Drop` impl (a `drop`
+    /// method in some module's `method_table` / `dylib_methods`). When
+    /// empty, the whole drop subsystem is a no-op — programs that define
+    /// no destructors pay zero overhead.
+    droppable_types: HashSet<SymbolId>,
 }
 
 impl<'a> TreeWalk<'a> {
@@ -147,6 +156,24 @@ impl<'a> TreeWalk<'a> {
         for _ in 0..n {
             state.push(ModuleRuntime::default());
         }
+        // Scan every module's method tables for `drop` impls so the
+        // scope-exit drop-glue knows which ADTs carry destructors.
+        let drop_sym = syms.lookup("drop");
+        let mut droppable_types: HashSet<SymbolId> = HashSet::new();
+        if let Some(ds) = drop_sym {
+            for slot in &modules {
+                for (ty, m) in slot.method_table.keys() {
+                    if *m == ds {
+                        droppable_types.insert(*ty);
+                    }
+                }
+                for (ty, m) in slot.dylib_methods.keys() {
+                    if *m == ds {
+                        droppable_types.insert(*ty);
+                    }
+                }
+            }
+        }
         Self {
             syms,
             modules,
@@ -157,6 +184,8 @@ impl<'a> TreeWalk<'a> {
             builtin_panic: builtins.panic,
             builtin_assert: builtins.assert,
             builtin_format: builtins.format,
+            drop_sym,
+            droppable_types,
         }
     }
 
@@ -324,28 +353,274 @@ impl<'a> TreeWalk<'a> {
             }
         }
 
+        // Parameters live in their own scope so their destructors run when
+        // the call frame unwinds — after the body's locals, before the
+        // caller continues.
+        env.push();
         for (param, slot) in f.params.iter().zip(slots.into_iter()) {
             env.bind(param.name, slot.unwrap());
         }
-        match self.eval_block(&f.body, &mut env, home) {
-            Ok(v) => Ok(v),
-            Err(TreeWalkError::Return(v)) => Ok(v),
+        let result = self.eval_block(&f.body, &mut env, home);
+        let drop_res = self.run_scope_drops(&mut env, home);
+        match result {
+            Ok(v) => {
+                drop_res?;
+                Ok(v)
+            }
+            Err(TreeWalkError::Return(v)) => {
+                drop_res?;
+                Ok(v)
+            }
+            // A genuine error takes priority over any drop-glue error.
             Err(e) => Err(e),
         }
     }
 
     fn eval_block(&self, b: &Block, env: &mut Env, home: ModuleId) -> Result<Value, TreeWalkError> {
         env.push();
+        let body = self.eval_block_body(b, env, home);
+        // Scope-exit drop-glue runs on EVERY exit path — normal completion
+        // and every `?`/return/break/continue error alike.
+        let drop_res = self.run_scope_drops(env, home);
+        let v = body?;
+        drop_res?;
+        Ok(v)
+    }
+
+    fn eval_block_body(
+        &self,
+        b: &Block,
+        env: &mut Env,
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
         for stmt in &b.stmts {
             self.eval_stmt(stmt, env, home)?;
         }
-        let result = if let Some(tr) = &b.trailing {
-            self.eval_expr(tr, env, home)?
+        if let Some(tr) = &b.trailing {
+            // The trailing expression is the block's value — it moves out
+            // to the enclosing context, so a bare binding is tombstoned.
+            self.eval_moved(tr, env, home)
         } else {
-            Value::Unit
+            Ok(Value::Unit)
+        }
+    }
+
+    /// Pop the innermost scope, running each binding's destructor in
+    /// reverse declaration order. A no-op (just `env.pop()`) when the
+    /// program defines no `Drop` types. Cells aliased elsewhere (e.g. a
+    /// `&mut self` receiver, a non-`move` closure capture) are skipped —
+    /// their owning scope drops them.
+    fn run_scope_drops(&self, env: &mut Env, home: ModuleId) -> Result<(), TreeWalkError> {
+        if self.droppable_types.is_empty() {
+            env.pop();
+            return Ok(());
+        }
+        let mut first_err: Option<TreeWalkError> = None;
+        for (_, cell) in env.drain_scope() {
+            // `try_unwrap` both proves sole ownership (a cell aliased by a
+            // `&mut self` receiver or a non-`move` capture is left for its
+            // owner to drop) and moves the value out without cloning.
+            let v = match Rc::try_unwrap(cell) {
+                Ok(refcell) => refcell.into_inner(),
+                Err(_) => continue,
+            };
+            if let Err(e) = self.drop_value(v, home, 0) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// True if `v` carries a destructor anywhere inside it.
+    fn value_needs_drop(&self, v: &Value) -> bool {
+        match v {
+            Value::Struct { type_name, fields } => {
+                self.droppable_types.contains(type_name)
+                    || fields.values().any(|f| self.value_needs_drop(f))
+            }
+            Value::TupleStruct { type_name, fields } => {
+                self.droppable_types.contains(type_name)
+                    || fields.iter().any(|f| self.value_needs_drop(f))
+            }
+            Value::UnitStruct { type_name } => self.droppable_types.contains(type_name),
+            Value::EnumVariant { enum_name, payload, .. } => {
+                self.droppable_types.contains(enum_name)
+                    || match payload {
+                        EnumPayload::Unit => false,
+                        EnumPayload::Tuple(items) => {
+                            items.iter().any(|i| self.value_needs_drop(i))
+                        }
+                        EnumPayload::Struct(fs) => {
+                            fs.values().any(|f| self.value_needs_drop(f))
+                        }
+                    }
+            }
+            Value::List(xs) | Value::Tuple(xs) | Value::Iter(xs) => {
+                xs.iter().any(|x| self.value_needs_drop(x))
+            }
+            Value::Map(m) => m
+                .iter()
+                .any(|(k, val)| self.value_needs_drop(&k.key) || self.value_needs_drop(val)),
+            _ => false,
+        }
+    }
+
+    /// Run `v`'s destructor (if its type has one) and then recursively
+    /// drop every value nested inside it — fields, elements, payloads —
+    /// mirroring Rust's "`Drop::drop` then drop fields" order. Errors are
+    /// deferred: the first is remembered, the rest of the structure still
+    /// drops, then the error propagates (RAII never leaks siblings).
+    fn drop_value(
+        &self,
+        v: Value,
+        home: ModuleId,
+        depth: u32,
+    ) -> Result<(), TreeWalkError> {
+        if depth > 10_000 {
+            return Err(TreeWalkError::Type(
+                "drop recursion limit exceeded".into(),
+            ));
+        }
+        let mut first_err: Option<TreeWalkError> = None;
+        let note = |r: Result<(), TreeWalkError>, slot: &mut Option<TreeWalkError>| {
+            if let Err(e) = r {
+                if slot.is_none() {
+                    *slot = Some(e);
+                }
+            }
         };
-        env.pop();
-        Ok(result)
+        match v {
+            Value::Unit
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::Char(_)
+            | Value::Str(_)
+            | Value::Ref { .. }
+            | Value::Module { .. }
+            | Value::Fn { .. }
+            | Value::Closure(_)
+            | Value::Moved => {}
+            Value::List(items) | Value::Tuple(items) | Value::Iter(items) => {
+                for it in items {
+                    note(self.drop_value(it, home, depth + 1), &mut first_err);
+                }
+            }
+            Value::Map(m) => {
+                for (k, val) in m {
+                    note(self.drop_value(*k.key, home, depth + 1), &mut first_err);
+                    note(self.drop_value(val, home, depth + 1), &mut first_err);
+                }
+            }
+            Value::Struct { type_name, fields } => {
+                if self.droppable_types.contains(&type_name) {
+                    let snap = Value::Struct { type_name, fields: fields.clone() };
+                    note(self.run_drop_method(snap, type_name, home), &mut first_err);
+                }
+                for (_, fv) in fields {
+                    note(self.drop_value(fv, home, depth + 1), &mut first_err);
+                }
+            }
+            Value::TupleStruct { type_name, fields } => {
+                if self.droppable_types.contains(&type_name) {
+                    let snap = Value::TupleStruct { type_name, fields: fields.clone() };
+                    note(self.run_drop_method(snap, type_name, home), &mut first_err);
+                }
+                for fv in fields {
+                    note(self.drop_value(fv, home, depth + 1), &mut first_err);
+                }
+            }
+            Value::UnitStruct { type_name } => {
+                if self.droppable_types.contains(&type_name) {
+                    note(
+                        self.run_drop_method(
+                            Value::UnitStruct { type_name },
+                            type_name,
+                            home,
+                        ),
+                        &mut first_err,
+                    );
+                }
+            }
+            Value::EnumVariant { enum_name, variant, payload } => {
+                if self.droppable_types.contains(&enum_name) {
+                    let snap = Value::EnumVariant {
+                        enum_name,
+                        variant,
+                        payload: payload.clone(),
+                    };
+                    note(self.run_drop_method(snap, enum_name, home), &mut first_err);
+                }
+                match payload {
+                    EnumPayload::Unit => {}
+                    EnumPayload::Tuple(items) => {
+                        for it in items {
+                            note(self.drop_value(it, home, depth + 1), &mut first_err);
+                        }
+                    }
+                    EnumPayload::Struct(fs) => {
+                        for (_, fv) in fs {
+                            note(self.drop_value(fv, home, depth + 1), &mut first_err);
+                        }
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Invoke the `drop` method registered for type `tag` on `value`.
+    /// Dylib impls route through the FFI shim; user `impl Drop` blocks
+    /// through the normal method table.
+    fn run_drop_method(
+        &self,
+        value: Value,
+        tag: SymbolId,
+        home: ModuleId,
+    ) -> Result<(), TreeWalkError> {
+        let Some(drop_sym) = self.drop_sym else { return Ok(()) };
+        let slot = &self.modules[home.0 as usize];
+        if let Some(entry) = slot.dylib_methods.get(&(tag, drop_sym)).copied() {
+            crate::treewalk::ffi::invoke_method(entry, value, vec![], self.syms)
+                .map_err(|e| TreeWalkError::Type(format!("drop: {}", e)))?;
+            return Ok(());
+        }
+        if let Some(f) = slot.method_table.get(&(tag, drop_sym)).copied() {
+            let cell = crate::treewalk::value::cell(value);
+            let self_ref = Value::Ref { mutable: true, cell, projections: vec![] };
+            let module_env =
+                self.state.borrow()[home.0 as usize].module_env.clone();
+            self.call_fn(f, home, vec![(None, self_ref)], Some(module_env))?;
+        }
+        Ok(())
+    }
+
+    /// Evaluate `e` as a value moved into a fresh owner. When `e` is a bare
+    /// binding holding a value with a destructor, tombstone that binding so
+    /// scope-exit drop-glue doesn't run the destructor a second time.
+    fn eval_moved(
+        &self,
+        e: &Expr,
+        env: &mut Env,
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        let v = self.eval_expr(e, env, home)?;
+        if !self.droppable_types.is_empty() {
+            if let ExprKind::Path(name) = &e.kind {
+                if self.value_needs_drop(&v) {
+                    env.tombstone(*name);
+                }
+            }
+        }
+        Ok(v)
     }
 
     fn eval_stmt(
@@ -356,12 +631,19 @@ impl<'a> TreeWalk<'a> {
     ) -> Result<(), TreeWalkError> {
         match &s.kind {
             StmtKind::Let { name, value, .. } => {
-                let v = self.eval_expr(value, env, home)?;
-                env.bind(*name, v);
+                let v = self.eval_moved(value, env, home)?;
+                if let Some(old) = env.bind(*name, v) {
+                    // This `let` shadowed an earlier binding in the same
+                    // scope — run the displaced value's destructor now.
+                    // `try_unwrap` skips it if the cell is still aliased.
+                    if let Ok(refcell) = Rc::try_unwrap(old) {
+                        self.drop_value(refcell.into_inner(), home, 0)?;
+                    }
+                }
                 Ok(())
             }
             StmtKind::LetElse { pat, value, diverging, .. } => {
-                let v = self.eval_expr(value, env, home)?;
+                let v = self.eval_moved(value, env, home)?;
                 if let Some(bindings) = self.try_match(pat, &v, home) {
                     for (name, val) in bindings {
                         env.bind(name, val);
@@ -376,7 +658,17 @@ impl<'a> TreeWalk<'a> {
                 }
             }
             StmtKind::Expr(e) | StmtKind::Semi(e) => {
-                self.eval_expr(e, env, home)?;
+                let v = self.eval_expr(e, env, home)?;
+                // A statement-position expression discards its value — if
+                // that value is a fresh temporary with a destructor, run
+                // it now (Rust drops temporaries at the `;`). A bare
+                // `name;` is left alone — its binding still owns it.
+                if !self.droppable_types.is_empty()
+                    && !matches!(e.kind, ExprKind::Path(_))
+                    && self.value_needs_drop(&v)
+                {
+                    self.drop_value(v, home, 0)?;
+                }
                 Ok(())
             }
         }
@@ -499,6 +791,17 @@ impl<'a> TreeWalk<'a> {
         home: ModuleId,
     ) -> Result<(), TreeWalkError> {
         if let Some((cell, projections)) = self.resolve_place(target, env, home)? {
+            // Run the destructor of whatever value `target` currently holds
+            // before it is overwritten.
+            if !self.droppable_types.is_empty() {
+                let old = crate::treewalk::value::resolve_projections(
+                    &crate::treewalk::value::cell_read(&cell),
+                    &projections,
+                );
+                if self.value_needs_drop(&old) {
+                    self.drop_value(old, home, 0)?;
+                }
+            }
             crate::treewalk::value::write_through_projections(&cell, &projections, value);
             return Ok(());
         }
@@ -601,7 +904,7 @@ impl<'a> TreeWalk<'a> {
         home: ModuleId,
     ) -> Result<Value, TreeWalkError> {
         use crate::treewalk::value::EnumPayload;
-        let v = self.eval_expr(inner, env, home)?;
+        let v = self.eval_moved(inner, env, home)?;
         // v5: `?` is driven purely by the `Try` trait — dispatch through
         // `.branch()` for every operand type, `Option` / `Result` included.
         let branch_sym = self
@@ -799,7 +1102,7 @@ impl<'a> TreeWalk<'a> {
             if is_tuple_variant {
                 let mut argv: Vec<Value> = Vec::with_capacity(args.len());
                 for a in args {
-                    argv.push(self.eval_expr(&a.value, env, home)?);
+                    argv.push(self.eval_moved(&a.value, env, home)?);
                 }
                 return Ok(Value::EnumVariant {
                     enum_name: *p,
@@ -852,10 +1155,28 @@ impl<'a> TreeWalk<'a> {
             }
         }
         // `StructName.method(args)` — when the receiver path names a known
-        // type (the slot's method_table holds an entry under that type
-        // tag), dispatch as an associated function call without trying to
-        // evaluate the receiver as a value.
+        // type (the slot's method_table / dylib_methods holds an entry under
+        // that type tag), dispatch as an associated function call without
+        // trying to evaluate the receiver as a value.
         if let ExprKind::Path(p) = &receiver.kind {
+            // Dylib associated function (`Cursor.new(..)`, `Error.new(..)`):
+            // a `self_kind::NONE` method registered under `(type, method)`.
+            if let Some(entry) = self.modules[home.0 as usize]
+                .dylib_methods
+                .get(&(*p, method))
+                .copied()
+            {
+                if entry.recv_kind == super::ffi::self_kind::NONE {
+                    let mut argv: Vec<Value> = Vec::with_capacity(args.len());
+                    for a in args {
+                        argv.push(self.eval_moved(&a.value, env, home)?);
+                    }
+                    return crate::treewalk::ffi::invoke(entry, argv, self.syms)
+                        .map_err(|e| {
+                            TreeWalkError::Type(format!("dylib assoc fn: {}", e))
+                        });
+                }
+            }
             let is_type = self.modules[home.0 as usize]
                 .method_table
                 .keys()
@@ -863,7 +1184,7 @@ impl<'a> TreeWalk<'a> {
             if is_type {
                 let mut argv: Vec<Value> = Vec::with_capacity(args.len());
                 for a in args {
-                    argv.push(self.eval_expr(&a.value, env, home)?);
+                    argv.push(self.eval_moved(&a.value, env, home)?);
                 }
                 if let Some(f) = self.modules[home.0 as usize]
                     .method_table
@@ -889,7 +1210,7 @@ impl<'a> TreeWalk<'a> {
         let recv = self.eval_expr(receiver, env, home)?;
         let mut argv: Vec<Value> = Vec::with_capacity(args.len());
         for a in args {
-            argv.push(self.eval_expr(&a.value, env, home)?);
+            argv.push(self.eval_moved(&a.value, env, home)?);
         }
         // Cross-module call through an import alias: `mod.fn(args)` —
         // dispatch through the target module's exports.
@@ -1096,16 +1417,24 @@ impl<'a> TreeWalk<'a> {
                 env.bind(name, val);
             }
             if let Some(g) = &arm.guard {
-                let gv = self.eval_expr(g, env, home)?;
+                let gv = match self.eval_expr(g, env, home) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        let _ = self.run_scope_drops(env, home);
+                        return Err(e);
+                    }
+                };
                 let pass = matches!(gv, Value::Bool(true));
                 if !pass {
-                    env.pop();
+                    self.run_scope_drops(env, home)?;
                     continue;
                 }
             }
             let result = self.eval_expr(&arm.body, env, home);
-            env.pop();
-            return result;
+            let drop_res = self.run_scope_drops(env, home);
+            let body_v = result?;
+            drop_res?;
+            return Ok(body_v);
         }
         Err(TreeWalkError::Type(
             "match: no arm matched the scrutinee (non-exhaustive at runtime)".to_string(),
@@ -1140,7 +1469,7 @@ impl<'a> TreeWalk<'a> {
             ExprKind::Str(sym) => Ok(Value::Str(self.syms.resolve(*sym).to_string())),
             ExprKind::Path(name) => self.resolve_name(*name, env, home),
             ExprKind::Assign { target, value } => {
-                let v = self.eval_expr(value, env, home)?;
+                let v = self.eval_moved(value, env, home)?;
                 self.eval_assign(target, v, env, home)?;
                 Ok(Value::Unit)
             }
@@ -1259,7 +1588,7 @@ impl<'a> TreeWalk<'a> {
             ExprKind::StructLit { fields, name } => {
                 let mut map: StdHashMap<SymbolId, Value> = StdHashMap::new();
                 for init in fields {
-                    let v = self.eval_expr(&init.value, env, home)?;
+                    let v = self.eval_moved(&init.value, env, home)?;
                     map.insert(init.name, v);
                 }
                 Ok(Value::Struct { type_name: *name, fields: map })
@@ -1396,7 +1725,7 @@ impl<'a> TreeWalk<'a> {
             }
             ExprKind::Break(value) => {
                 let v = match value {
-                    Some(e) => self.eval_expr(e, env, home)?,
+                    Some(e) => self.eval_moved(e, env, home)?,
                     None => Value::Unit,
                 };
                 Err(TreeWalkError::Break(v))
@@ -1404,7 +1733,7 @@ impl<'a> TreeWalk<'a> {
             ExprKind::Continue => Err(TreeWalkError::Continue),
             ExprKind::Return(value) => {
                 let v = match value {
-                    Some(e) => self.eval_expr(e, env, home)?,
+                    Some(e) => self.eval_moved(e, env, home)?,
                     None => Value::Unit,
                 };
                 Err(TreeWalkError::Return(v))
@@ -1464,7 +1793,7 @@ impl<'a> TreeWalk<'a> {
             ExprKind::ListLit { elements } => {
                 let mut items = Vec::with_capacity(elements.len());
                 for el in elements {
-                    items.push(self.eval_expr(el, env, home)?.deref_clone());
+                    items.push(self.eval_moved(el, env, home)?.deref_clone());
                 }
                 Ok(Value::List(items))
             }
@@ -1474,8 +1803,8 @@ impl<'a> TreeWalk<'a> {
                     Value,
                 > = indexmap::IndexMap::new();
                 for (k, v) in entries {
-                    let kv = self.eval_expr(k, env, home)?.deref_clone();
-                    let vv = self.eval_expr(v, env, home)?.deref_clone();
+                    let kv = self.eval_moved(k, env, home)?.deref_clone();
+                    let vv = self.eval_moved(v, env, home)?.deref_clone();
                     let code = self.hash_key(&kv, home)?;
                     m.insert(
                         crate::treewalk::value::HashedKey {
@@ -1493,7 +1822,7 @@ impl<'a> TreeWalk<'a> {
                 }
                 let mut items = Vec::with_capacity(elements.len());
                 for el in elements {
-                    items.push(self.eval_expr(el, env, home)?.deref_clone());
+                    items.push(self.eval_moved(el, env, home)?.deref_clone());
                 }
                 Ok(Value::Tuple(items))
             }
@@ -2568,7 +2897,7 @@ impl<'a> TreeWalk<'a> {
         // Evaluate every argument once, paired with its optional name.
         let mut named_args: Vec<(Option<SymbolId>, Value)> = Vec::with_capacity(args.len());
         for a in args {
-            named_args.push((a.name, self.eval_expr(&a.value, env, home)?));
+            named_args.push((a.name, self.eval_moved(&a.value, env, home)?));
         }
         // Positional-only consumers (builtins, constructors, closures) reject
         // named arguments via this helper.
@@ -2743,8 +3072,10 @@ impl<'a> TreeWalk<'a> {
             env.bind(*name, value);
         }
         let result = self.eval_expr(&cv.body, &mut env, cv.home);
-        env.pop();
-        result
+        let drop_res = self.run_scope_drops(&mut env, cv.home);
+        let v = result?;
+        drop_res?;
+        Ok(v)
     }
 
     fn resolve_name(
@@ -2937,7 +3268,8 @@ impl<'a> TreeWalk<'a> {
             | Value::List(_)
             | Value::Map(_)
             | Value::Tuple(_)
-            | Value::Iter(_) => (format_value_to_string(v, self.syms), 0),
+            | Value::Iter(_)
+            | Value::Moved => (format_value_to_string(v, self.syms), 0),
             // Handled by the early `if let` recursion above.
             Value::Ref { .. } => unreachable!("Ref dereffed above"),
         };
@@ -3464,6 +3796,7 @@ fn format_value(out: &mut String, v: &Value, syms: &Symbols) {
         Value::Iter(items) => {
             let _ = write!(out, "<iterator, {} remaining>", items.len());
         }
+        Value::Moved => out.push_str("<moved>"),
     }
 }
 

@@ -187,8 +187,12 @@ pub(crate) fn gather_imports(
     // and the imported `pub let` consts. Stdlib targets are already folded.
     let mut seen: std::collections::HashSet<rsl_syntax::ModuleId> =
         std::collections::HashSet::new();
-    for edge in &module.imports {
-        let tid = edge.target;
+    // Worklist of modules to fold. A dylib module (`std.io`) may itself
+    // depend on other dylib modules (`std.fs` → `std.io`); those transitive
+    // deps must be folded too so the importer can name their types.
+    let mut work: Vec<rsl_syntax::ModuleId> =
+        module.imports.iter().map(|e| e.target).collect();
+    while let Some(tid) = work.pop() {
         if tid == module.id || graph.stdlib_modules.contains(&tid) {
             continue;
         }
@@ -196,9 +200,24 @@ pub(crate) fn gather_imports(
             continue;
         }
         let target = &graph.modules[tid.0 as usize];
+        // Pull in this module's own (dylib) imports transitively.
+        if matches!(target.source_loc, crate::source_loc::SourceLoc::Dylib) {
+            for e in &target.imports {
+                work.push(e.target);
+            }
+        }
+        // A dylib module (e.g. `import std.io`) is folded wholesale — its
+        // traits/structs/enums must all be visible so its own `impl` blocks
+        // type-check. A regular rsl module keeps name-filtered folding so
+        // over-importing doesn't leak un-imported names.
+        let is_dylib = matches!(
+            target.source_loc,
+            crate::source_loc::SourceLoc::Dylib
+        );
         for it in &target.ast.items {
             match it {
-                Item::Impl(_) => items.push(it.clone()),
+                Item::Impl(_) | Item::Trait(_) => items.push(it.clone()),
+                _ if is_dylib && is_pub_item(it) => items.push(it.clone()),
                 _ if is_pub_item(it) && item_name_in_scope(it, info) => {
                     items.push(it.clone());
                 }
@@ -383,6 +402,14 @@ pub(crate) fn build_slots<'a>(graph: &'a ModuleGraph, syms: &rsl_syntax::Symbols
             if let Some(dl) = graph.dylibs.get(&m.id) {
                 extract(dl, true, &mut dylib_fns, &mut dylib_methods);
             }
+            // Explicitly-imported dylibs (`import std.io`, third-party
+            // cdylibs): fold their `impl` methods + free fns so trait
+            // dispatch and associated-function calls resolve in this module.
+            for edge in &m.imports {
+                if let Some(dl) = graph.dylibs.get(&edge.target) {
+                    extract(dl, true, &mut dylib_fns, &mut dylib_methods);
+                }
+            }
             // Fold every stdlib dylib's `impl` methods into this module so
             // trait dispatch on stdlib ADT values (`Option`, `Range`, …)
             // resolves here. Free fns are reached through name resolution
@@ -476,6 +503,22 @@ pub(crate) fn build_slots<'a>(graph: &'a ModuleGraph, syms: &rsl_syntax::Symbols
                         &mut enum_unit_variants,
                         &mut enum_tuple_variants,
                     );
+                }
+            }
+            // Catalog explicitly-imported dylib modules' struct/enum names
+            // so `import std.io`'d unit structs (`Stdin`, …) and variant
+            // constructors are usable.
+            for edge in &m.imports {
+                if graph.dylibs.contains_key(&edge.target) {
+                    for item in &graph.modules[edge.target.0 as usize].ast.items {
+                        catalog_item(
+                            item,
+                            &mut unit_structs,
+                            &mut tuple_structs,
+                            &mut enum_unit_variants,
+                            &mut enum_tuple_variants,
+                        );
+                    }
                 }
             }
             for item in &m.ast.items {
@@ -608,6 +651,13 @@ fn check_pub_export(
                     );
                     return false;
                 }
+                return true;
+            }
+            // Enums and traits are always exported.
+            Item::Enum(e) if e.name == name => return true,
+            Item::Trait(t) if t.name == name => return true,
+            // Importing an enum by one of its variant names.
+            Item::Enum(e) if e.variants.iter().any(|v| v.name == name) => {
                 return true;
             }
             _ => {}

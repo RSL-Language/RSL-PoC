@@ -114,6 +114,15 @@ trait Rem<Rhs> {
     fn rem(self, rhs: Rhs) -> Self::Output;
 }
 
+/// RAII cleanup hook. The interpreter runs `drop(&mut self)` for every
+/// owned binding at scope exit, in reverse declaration order. A type that
+/// carries a `Drop` impl becomes affine (move-only) — the borrow checker
+/// rejects use-after-move so the destructor runs exactly once.
+#[rsl_trait]
+trait Drop {
+    fn drop(&mut self);
+}
+
 rsl_abi::declare_root!(
     crate_name = "std-ops",
     crate_version = env!("CARGO_PKG_VERSION"),

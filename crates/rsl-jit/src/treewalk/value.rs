@@ -212,6 +212,11 @@ pub enum Value {
     /// Iterator cursor. Holds the not-yet-yielded items in *reverse* order
     /// so `next()` is a cheap `pop()`.
     Iter(Vec<Value>),
+    /// Tombstone left in a binding's cell after its affine value was moved
+    /// out. The borrow checker proves a moved binding is never read again,
+    /// so this is only ever observed by scope-exit drop-glue, which skips
+    /// it — the destructor runs on the new owner instead.
+    Moved,
 }
 
 /// Heap payload behind `Value::Closure`. Kept behind an `Rc` so cloning a
@@ -261,6 +266,7 @@ impl Value {
             Value::Map(_) => "HashMap",
             Value::Tuple(_) => "tuple",
             Value::Iter(_) => "iterator",
+            Value::Moved => "<moved>",
         }
     }
 
@@ -477,6 +483,7 @@ impl fmt::Display for Value {
                 f.write_str(")")
             }
             Value::Iter(items) => write!(f, "<iterator, {} remaining>", items.len()),
+            Value::Moved => f.write_str("<moved>"),
         }
     }
 }

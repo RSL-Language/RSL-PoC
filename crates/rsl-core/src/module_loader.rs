@@ -371,6 +371,19 @@ fn resolve_import(
 /// `foo` → `~/.rsl/store/*/foo/v<latest>/lib.rsl` if exactly one match;
 /// errors otherwise. Also consults the picked package's `[dylib]` table.
 fn resolve_bare(segments: &[&str]) -> Result<ResolvedTarget, LoadError> {
+    // `import std.<x>` — the non-prelude standard library. These ship as
+    // `libstd_<x>` cdylibs alongside the prelude crates but are NOT
+    // auto-folded into every module (their names would collide with user
+    // identifiers); user code reaches them with an explicit import.
+    if segments.len() == 2 && segments[0] == "std" {
+        if let Some(p) = find_stdlib_dylib(segments[1]) {
+            return Ok(ResolvedTarget::Dylib(p));
+        }
+        return Err(LoadError::BareImportUnsupported(format!(
+            "no standard-library module `std.{}`",
+            segments[1]
+        )));
+    }
     let store = match rsl_pkg::Store::open_default() {
         Some(s) => s,
         None => return Err(LoadError::BareImportUnsupported(segments.join("."))),

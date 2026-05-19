@@ -1,0 +1,16 @@
+// A type with a `Drop` impl is affine: using it after a move is E0382.
+struct Handle {
+    id: Int,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        print("drop", self.id);
+    }
+}
+
+fn main() {
+    let a = Handle { id: 1 };
+    let b = a;
+    print(a.id);
+}
