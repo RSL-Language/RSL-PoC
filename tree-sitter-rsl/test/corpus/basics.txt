@@ -1,0 +1,401 @@
+==================
+hello world
+==================
+
+print("hello, world");
+
+---
+
+(source_file
+  (expression_statement
+    (call_expression
+      callee: (identifier)
+      arguments: (argument_list
+        (string_literal
+          (string_content))))))
+
+==================
+let with annotation
+==================
+
+let x: Int = 42;
+
+---
+
+(source_file
+  (let_statement
+    name: (identifier)
+    type: (type_path
+      (identifier))
+    value: (integer_literal)))
+
+==================
+fn definition with parameters and return type
+==================
+
+fn square(n: Int) -> Int {
+    n * n
+}
+
+---
+
+(source_file
+  (fn_definition
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_path
+          (identifier))))
+    return_type: (type_path
+      (identifier))
+    body: (block
+      trailing: (binary_expression
+        left: (identifier)
+        right: (identifier)))))
+
+==================
+f-string with interpolation
+==================
+
+print(f"x = {x}");
+
+---
+
+(source_file
+  (expression_statement
+    (call_expression
+      callee: (identifier)
+      arguments: (argument_list
+        (f_string
+          (f_string_text)
+          (f_string_interpolation
+            expression: (identifier)))))))
+
+==================
+struct definition and literal
+==================
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+let p = Point { x: 3, y: 4 };
+
+---
+
+(source_file
+  (struct_definition
+    name: (identifier)
+    (field_definition
+      name: (identifier)
+      type: (type_path
+        (identifier)))
+    (field_definition
+      name: (identifier)
+      type: (type_path
+        (identifier))))
+  (let_statement
+    name: (identifier)
+    value: (struct_literal
+      type: (identifier)
+      (field_initializer
+        name: (identifier)
+        value: (integer_literal))
+      (field_initializer
+        name: (identifier)
+        value: (integer_literal)))))
+
+==================
+if-else as expression
+==================
+
+let parity = if n % 2 == 0 { "even" } else { "odd" };
+
+---
+
+(source_file
+  (let_statement
+    name: (identifier)
+    value: (if_expression
+      condition: (binary_expression
+        left: (binary_expression
+          left: (identifier)
+          right: (integer_literal))
+        right: (integer_literal))
+      consequence: (block
+        trailing: (string_literal
+          (string_content)))
+      alternative: (block
+        trailing: (string_literal
+          (string_content))))))
+
+==================
+references in types and expressions
+==================
+
+fn borrow(s: &str) -> &str {
+    s
+}
+
+let r = &mut x;
+
+---
+
+(source_file
+  (fn_definition
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (reference_type
+          (type_path
+            (identifier)))))
+    return_type: (reference_type
+      (type_path
+        (identifier)))
+    body: (block
+      trailing: (identifier)))
+  (let_statement
+    name: (identifier)
+    value: (reference_expression
+      (mutable)
+      (identifier))))
+
+==================
+top-level and fn main together
+==================
+
+let n = 5;
+print(n);
+
+fn main() {
+    print(n);
+}
+
+---
+
+(source_file
+  (let_statement
+    name: (identifier)
+    value: (integer_literal))
+  (expression_statement
+    (call_expression
+      callee: (identifier)
+      arguments: (argument_list
+        (identifier))))
+  (fn_definition
+    name: (identifier)
+    parameters: (parameter_list)
+    body: (block
+      (expression_statement
+        (call_expression
+          callee: (identifier)
+          arguments: (argument_list
+            (identifier)))))))
+
+==================
+comments
+==================
+
+// line comment
+/* block
+   comment */
+let x = 1;
+
+---
+
+(source_file
+  (line_comment)
+  (block_comment)
+  (let_statement
+    name: (identifier)
+    value: (integer_literal)))
+
+==================
+import relative module with alias
+==================
+
+import .foo.bar as fb
+
+---
+
+(source_file
+  (import_item
+    path: (import_path
+      (identifier)
+      (identifier))
+    alias: (identifier)))
+
+==================
+from .util import braces
+==================
+
+from .util import { add, GREETING as g };
+
+---
+
+(source_file
+  (from_import_item
+    from: (import_path
+      (identifier))
+    (imported_name
+      name: (identifier))
+    (imported_name
+      name: (identifier)
+      alias: (identifier))))
+
+==================
+from import group alias
+==================
+
+from .util import { add, minus } as math;
+
+---
+
+(source_file
+  (from_import_item
+    from: (import_path
+      (identifier))
+    (imported_name
+      name: (identifier))
+    (imported_name
+      name: (identifier))
+    group: (identifier)))
+
+==================
+from import wildcard
+==================
+
+from .util import *;
+
+---
+
+(source_file
+  (from_import_item
+    from: (import_path
+      (identifier))))
+
+==================
+pipe closure with expression body
+==================
+
+let inc = |x| x + 1;
+
+---
+
+(source_file
+  (let_statement
+    name: (identifier)
+    value: (closure_expression
+      parameters: (closure_parameters
+        (closure_parameter
+          name: (identifier)))
+      body: (binary_expression
+        left: (identifier)
+        right: (integer_literal)))))
+
+==================
+empty-param closure
+==================
+
+let f = || 42;
+
+---
+
+(source_file
+  (let_statement
+    name: (identifier)
+    value: (closure_expression
+      parameters: (closure_parameters)
+      body: (integer_literal))))
+
+==================
+anonymous fn expression
+==================
+
+let double = fn(x: Int) -> Int { x + x };
+
+---
+
+(source_file
+  (let_statement
+    name: (identifier)
+    value: (fn_expression
+      parameters: (parameter_list
+        (parameter
+          name: (identifier)
+          type: (type_path
+            (identifier))))
+      return_type: (type_path
+        (identifier))
+      body: (block
+        trailing: (binary_expression
+          left: (identifier)
+          right: (identifier))))))
+
+==================
+named fn expression as argument
+==================
+
+let v = apply(fn helper(x: Int) -> Int { x });
+
+---
+
+(source_file
+  (let_statement
+    name: (identifier)
+    value: (call_expression
+      callee: (identifier)
+      arguments: (argument_list
+        (fn_expression
+          name: (identifier)
+          parameters: (parameter_list
+            (parameter
+              name: (identifier)
+              type: (type_path
+                (identifier))))
+          return_type: (type_path
+            (identifier))
+          body: (block
+            trailing: (identifier)))))))
+
+==================
+pub items and let
+==================
+
+pub fn exported() -> Int { 1 }
+pub struct Point { pub x: Int, y: Int }
+pub let GREETING: str = "hi";
+
+---
+
+(source_file
+  (fn_definition
+    (visibility)
+    name: (identifier)
+    parameters: (parameter_list)
+    return_type: (type_path
+      (identifier))
+    body: (block
+      trailing: (integer_literal)))
+  (struct_definition
+    (visibility)
+    name: (identifier)
+    (field_definition
+      (visibility)
+      name: (identifier)
+      type: (type_path
+        (identifier)))
+    (field_definition
+      name: (identifier)
+      type: (type_path
+        (identifier))))
+  (let_statement
+    (visibility)
+    name: (identifier)
+    type: (type_path
+      (identifier))
+    value: (string_literal
+      (string_content))))

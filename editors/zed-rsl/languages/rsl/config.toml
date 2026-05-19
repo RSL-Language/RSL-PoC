@@ -1,0 +1,28 @@
+name = "RSL"
+grammar = "rsl"
+path_suffixes = ["rsl"]
+
+# Line comment + block comment markers (`Ctrl/Cmd-/` toggles these).
+line_comments = ["// "]
+block_comment = ["/* ", " */"]
+
+# Standard 4-space indentation matches the parser's pretty-printer.
+tab_size = 4
+hard_tabs = false
+
+# Auto-bracket pairing.
+brackets = [
+    { start = "{",  end = "}",  close = true, newline = true  },
+    { start = "(",  end = ")",  close = true, newline = false },
+    { start = "\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+]
+
+autoclose_before = ";:.,=}])>"
+
+# Characters that count as identifier continuations for word-wise motion
+# and word-completion. Mirrors the lexer's `is_ident_continue`.
+word_characters = ["_"]
+
+# Surface a few standard scope vocabulary names so themes can target them
+# consistently with other ML-family languages.
+scope_opt_in_language_servers = []

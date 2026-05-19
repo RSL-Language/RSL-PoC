@@ -1,0 +1,22 @@
+// Showcase file used to eyeball syntax highlighting in editors.
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn distance_sq(p: &Point) -> Int {
+    p.x * p.x + p.y * p.y
+}
+
+// Module-level state runs on load.
+let origin = Point { x: 0, y: 0 };
+print(f"origin loaded at ({origin.x}, {origin.y})")
+
+fn main() {
+    let p = Point { x: 3, y: 4 };
+    let d = distance_sq(&p);
+    let parity = if d % 2 == 0 { "even" } else { "odd" };
+    print(f"d = {d} ({parity})")
+    assert(d == 25);
+}

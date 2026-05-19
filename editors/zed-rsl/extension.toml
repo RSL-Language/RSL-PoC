@@ -1,0 +1,26 @@
+id = "rsl"
+name = "RSL"
+description = "Syntax highlighting, outline, and structural editing for the rsl scripting language."
+version = "0.1.0"
+schema_version = 1
+authors = ["rsl contributors"]
+repository = "https://example.invalid/rsl"
+
+# Grammar source. Zed clones the repository at the pinned commit when the
+# extension is installed.
+#
+# For local development we point at the sibling tree-sitter-rsl checkout
+# via a file:// URL. `scripts/sync-grammar.sh` initializes that checkout
+# as a git repo (if needed), refreshes the parser, and rewrites the
+# `commit =` line below to the current HEAD. Run it any time you change
+# `grammar.js`, then re-run "zed: install dev extension".
+#
+# Before publishing, replace `repository` with the public Git URL and
+# `commit` with the published commit hash.
+[grammars.rsl]
+repository = "file:///Users/jel1yspot/Documents/repos/rsl/tree-sitter-rsl"
+commit = "0fa76095db34e12dd4ab046f5b30bd752dbefa05"
+
+[language_servers]
+# No language server yet — M9 will add `rsl-ls` and wire it here. The
+# extension still provides highlighting/outline without one.

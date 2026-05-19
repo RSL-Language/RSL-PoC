@@ -1,0 +1,3 @@
+# `grammars/rsl/` is a clone Zed creates on install. We delete it on each
+# `scripts/sync-grammar.sh` run so Zed re-clones at the pinned commit.
+grammars/rsl/

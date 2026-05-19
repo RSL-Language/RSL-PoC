@@ -1,0 +1,15 @@
+# `src/` (generated parser.c, parser.h, tree_sitter/) IS committed so Zed
+# and other consumers can build the grammar without running
+# `tree-sitter generate` themselves.
+
+bindings/
+build/
+node_modules/
+prebuilds/
+*.so
+*.dylib
+*.dll
+Cargo.lock
+
+# Editor / OS noise
+.DS_Store
