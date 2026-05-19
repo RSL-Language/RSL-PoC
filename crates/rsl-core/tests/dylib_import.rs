@@ -125,7 +125,7 @@ fn dylib_import_with_target_mismatch_is_reported() {
     opts.target_triple = Some("wasm32-unknown-unknown".to_string());
 
     let exit = run_single_file(rsl, opts).expect("run_single_file");
-    // Mismatched target ⇒ load failure, which the driver renders and
-    // returns exit code 1.
-    assert_eq!(exit, 1);
+    // Mismatched target ⇒ load failure. Phase 4 tiered exit codes:
+    // a load/system error returns 3 (distinct from static `1` / runtime `2`).
+    assert_eq!(exit, 3);
 }

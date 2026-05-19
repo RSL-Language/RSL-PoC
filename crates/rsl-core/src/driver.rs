@@ -11,15 +11,15 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use rsl_crypto::{sign_and_rewrite, AstHash};
-use rsl_jit::{DylibFnEntry, ModuleSlot, TreeWalk, TreeWalkBuiltins};
+use rsl_jit::{DylibFnEntry, ModuleSlot};
 use rsl_syntax::ast::{FnDef, Item};
-use rsl_syntax::{ast_hash, ModuleId, SymbolId};
-use rsl_types::{check_module_with_imports, ImportInfo};
+use rsl_syntax::{ModuleId, SymbolId};
+use rsl_types::ImportInfo;
 
-use crate::diag_render::render;
-use crate::module_loader::{load_graph, ImportEdgeKind, ModuleGraph};
-use crate::session::{Session, TrustLevel};
+use crate::metrics::PipelineMetrics;
+use crate::module_loader::{ImportEdgeKind, ModuleGraph};
+use crate::pipeline::{run_pipeline, PipelineCx};
+use crate::session::{Artifacts, SessionConfig, TrustLevel};
 
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
@@ -43,97 +43,32 @@ pub fn default_target_triple() -> &'static str {
     option_env!("RSL_TARGET_TRIPLE").unwrap_or("unknown-target")
 }
 
+/// Compile and run a single entry file. Pure orchestration: assemble the
+/// pipeline config, run the staged pipeline, emit timings if enabled.
 pub fn run_single_file(path: PathBuf, opts: RunOptions) -> Result<i32> {
-    let mut sess = Session::new(opts.trust);
-    let target = opts
-        .target_triple
-        .clone()
-        .unwrap_or_else(|| default_target_triple().to_string());
-
-    // 1. Walk the import graph.
-    let inject_prelude = !opts.no_prelude;
-    let mut graph = match load_graph(
-        path.clone(),
-        &mut sess.sources,
-        &mut sess.syms,
-        &target,
-        inject_prelude,
-    ) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("error loading modules: {}", e);
-            return Ok(1);
-        }
+    let cfg = SessionConfig {
+        entry: path,
+        trust: opts.trust,
+        args: opts.args,
+        no_sign: opts.no_sign,
+        check_only: opts.check_only,
+        target_triple: opts.target_triple,
+        no_prelude: opts.no_prelude,
     };
-    sess.diags.append(&mut graph.diags);
-
-    // 2. Per-module type + borrow check. The outcomes aren't retained — we
-    //    only consume their diagnostics and feed `outcome.table` into the
-    //    borrow checker in the same iteration.
-    for module in &graph.modules {
-        let info = build_import_info(module, &graph);
-        // Fold the stdlib modules' type/trait/impl definitions into this
-        // module's `collect()` scope (excluding the module itself, so a
-        // stdlib module doesn't redefine its own items). This replaces
-        // the old hardcoded builtin synthesis in `rsl-types`.
-        let std_items = gather_stdlib_items(&graph, module.id);
-        let mut outcome =
-            check_module_with_imports(&module.ast, &mut sess.syms, &info, &std_items);
-        sess.diags.append(&mut outcome.diags);
-        rsl_borrow::check(&module.ast, &outcome.table, &outcome.defs, &sess.syms, &mut sess.diags);
-    }
-
-    // Render diagnostics regardless; bail if any errors.
-    if !sess.diags.is_empty() {
-        for d in &sess.diags {
-            eprint!("{}", render(d, &sess.sources));
-        }
-        return Ok(1);
-    }
-
-    // 3. Validate `from X import Y` against the target module's pub items.
-    if let Err(code) = validate_exports(&graph, &sess.syms) {
-        return Ok(code);
-    }
-
-    // 4. Auto-sign any user-project file that lacked a verified header.
-    if !opts.no_sign {
-        for module in &graph.modules {
-            if module.needs_signing {
-                let h = ast_hash(&module.ast, &sess.syms);
-                let body = sess.sources.source(module.file).to_string();
-                if let Err(e) = sign_and_rewrite(&module.path, &body, AstHash::from_bytes(h)) {
-                    eprintln!("warning: could not sign {}: {}", module.path.display(), e);
-                }
-            }
-        }
-    }
-
-    // `rsl check` stops after the static checks complete; the rest of the
-    // pipeline (runtime) is skipped.
-    if opts.check_only {
-        return Ok(0);
-    }
-
-    // 5. Build interpreter slots + run.
-    let builtins = TreeWalkBuiltins {
-        print: sess.syms.intern("print"),
-        eprint: sess.syms.intern("eprint"),
-        dbg: sess.syms.intern("dbg"),
-        panic: sess.syms.intern("panic"),
-        assert: sess.syms.intern("assert"),
-        format: sess.syms.intern("format"),
+    let mut metrics = PipelineMetrics::default();
+    let mut cx = PipelineCx {
+        cfg: &cfg,
+        art: Artifacts::new(),
+        metrics: &mut metrics,
     };
-    let slots = build_slots(&graph, &sess.syms);
-    let walker = TreeWalk::new(slots, &sess.syms, builtins);
-    if let Err(e) = walker.run_entry(ModuleId(0), /*is_entry=*/ true) {
-        eprintln!("runtime error: {}", e);
-        return Ok(1);
+    let code = run_pipeline(&mut cx);
+    if PipelineMetrics::enabled() {
+        metrics.report();
     }
-    Ok(0)
+    Ok(code)
 }
 
-fn build_import_info(
+pub(crate) fn build_import_info(
     module: &crate::module_loader::LoadedModule,
     graph: &ModuleGraph,
 ) -> ImportInfo {
@@ -190,21 +125,112 @@ fn build_import_info(
     info
 }
 
-/// Union the AST items of every stdlib module except `self_id`. These are
-/// folded into `self_id`'s `collect()` so its `Option` / `Range` / `Try`
-/// etc. resolve — the replacement for language-core builtin synthesis.
-fn gather_stdlib_items(
+/// True for items whose definition a `pub`-import makes visible to an
+/// importer (so it can be folded into the importer's type-check scope).
+fn is_pub_item(it: &Item) -> bool {
+    match it {
+        Item::Fn(f) => f.vis.is_pub,
+        Item::Struct(s) => s.vis.is_pub,
+        // Enums + traits are pub-by-construction in this language stage.
+        Item::Enum(_) | Item::Trait(_) => true,
+        _ => false,
+    }
+}
+
+/// Definitions visible to a module for type checking — see
+/// [`gather_visible_items`].
+pub(crate) struct VisibleScope {
+    /// Folded item definitions (fns, types, traits, impls).
+    pub items: Vec<rsl_syntax::ast::Item>,
+    /// Imported `pub let` constants, as top-level statements.
+    pub lets: Vec<rsl_syntax::ast::Stmt>,
+}
+
+/// Every stdlib module's items, folded wholesale (the replacement for
+/// language-core builtin synthesis). Phase 3: built **once** per pipeline
+/// run and shared by reference across all *user* modules, instead of
+/// re-cloned for every module.
+pub(crate) fn gather_stdlib(graph: &ModuleGraph) -> Vec<rsl_syntax::ast::Item> {
+    gather_stdlib_excluding(graph, None)
+}
+
+/// As [`gather_stdlib`], but skips one module — used when type-checking a
+/// stdlib module itself, so its own (un-nameable, thus un-dedup-able)
+/// `impl` blocks aren't folded in twice (which would trip E0119).
+pub(crate) fn gather_stdlib_excluding(
     graph: &ModuleGraph,
-    self_id: rsl_syntax::ModuleId,
+    exclude: Option<rsl_syntax::ModuleId>,
 ) -> Vec<rsl_syntax::ast::Item> {
-    let mut out: Vec<rsl_syntax::ast::Item> = Vec::new();
+    let mut items: Vec<rsl_syntax::ast::Item> = Vec::new();
     for &sid in &graph.stdlib_modules {
-        if sid == self_id {
+        if Some(sid) == exclude {
             continue;
         }
-        out.extend(graph.modules[sid.0 as usize].ast.items.iter().cloned());
+        items.extend(graph.modules[sid.0 as usize].ast.items.iter().cloned());
     }
-    out
+    items
+}
+
+/// The `pub` items / `pub let` consts of the user modules `module`
+/// imports, restricted to the names actually brought into scope (`info`).
+/// Phase 2: this is what lets cross-module references be checked against
+/// real signatures instead of the old `Ty::Never` shim.
+pub(crate) fn gather_imports(
+    graph: &ModuleGraph,
+    module: &crate::module_loader::LoadedModule,
+    info: &ImportInfo,
+) -> VisibleScope {
+    let mut items: Vec<rsl_syntax::ast::Item> = Vec::new();
+    let mut lets: Vec<rsl_syntax::ast::Stmt> = Vec::new();
+    // Imported user modules — fold pub items whose name was brought into
+    // scope, their `impl` blocks (so methods on imported types resolve),
+    // and the imported `pub let` consts. Stdlib targets are already folded.
+    let mut seen: std::collections::HashSet<rsl_syntax::ModuleId> =
+        std::collections::HashSet::new();
+    for edge in &module.imports {
+        let tid = edge.target;
+        if tid == module.id || graph.stdlib_modules.contains(&tid) {
+            continue;
+        }
+        if !seen.insert(tid) {
+            continue;
+        }
+        let target = &graph.modules[tid.0 as usize];
+        for it in &target.ast.items {
+            match it {
+                Item::Impl(_) => items.push(it.clone()),
+                _ if is_pub_item(it) && item_name_in_scope(it, info) => {
+                    items.push(it.clone());
+                }
+                _ => {}
+            }
+        }
+        for stmt in &target.ast.top_level.stmts {
+            if let rsl_syntax::ast::StmtKind::Let { vis, name, .. } = &stmt.kind {
+                if vis.is_pub && info.from_names.contains(name) {
+                    lets.push(stmt.clone());
+                }
+            }
+        }
+    }
+    VisibleScope { items, lets }
+}
+
+/// Whether a folded item's name was actually brought into the importer's
+/// scope by an `import` (so over-importing a module doesn't leak its other
+/// pub items). Enum names count when the enum name or any variant is in
+/// scope.
+fn item_name_in_scope(it: &Item, info: &ImportInfo) -> bool {
+    match it {
+        Item::Fn(f) => info.from_names.contains(&f.name),
+        Item::Struct(s) => info.from_names.contains(&s.name),
+        Item::Trait(t) => info.from_names.contains(&t.name),
+        Item::Enum(e) => {
+            info.from_names.contains(&e.name)
+                || e.variants.iter().any(|v| info.from_names.contains(&v.name))
+        }
+        _ => false,
+    }
 }
 
 /// Catalog one AST item's struct / enum-variant constructors into the
@@ -272,7 +298,7 @@ fn collect_pub_names(target: &crate::module_loader::LoadedModule) -> Vec<rsl_syn
     out
 }
 
-fn build_slots<'a>(graph: &'a ModuleGraph, syms: &rsl_syntax::Symbols) -> Vec<ModuleSlot<'a>> {
+pub(crate) fn build_slots<'a>(graph: &'a ModuleGraph, syms: &rsl_syntax::Symbols) -> Vec<ModuleSlot<'a>> {
     let lookup = |name: &str| -> SymbolId {
         syms.lookup(name)
             .expect("prelude symbol must have been interned during type-check pass")
@@ -523,7 +549,7 @@ fn build_slots<'a>(graph: &'a ModuleGraph, syms: &rsl_syntax::Symbols) -> Vec<Mo
 /// Static pub-check: every `from X import { Y, ... }` (or `as group` form)
 /// must reference a pub item in the target module. Wildcard imports skip
 /// this check — they're definitionally only the pub items.
-fn validate_exports(graph: &ModuleGraph, syms: &rsl_syntax::Symbols) -> std::result::Result<(), i32> {
+pub(crate) fn validate_exports(graph: &ModuleGraph, syms: &rsl_syntax::Symbols) -> std::result::Result<(), i32> {
     let mut had = false;
     for module in &graph.modules {
         for (item, edge) in module

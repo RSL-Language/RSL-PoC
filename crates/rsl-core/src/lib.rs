@@ -9,7 +9,9 @@
 
 pub mod diag_render;
 pub mod driver;
+pub mod metrics;
 pub mod module_loader;
+pub mod pipeline;
 pub mod session;
 pub mod source_loc;
 pub mod sourcemap;

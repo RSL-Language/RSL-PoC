@@ -60,7 +60,7 @@ pub struct ImportInfo {
 }
 
 pub fn check_module(module: &Module, syms: &mut Symbols) -> CheckOutcome {
-    check_module_with_imports(module, syms, &ImportInfo::default(), &[])
+    check_module_with_imports(module, syms, &ImportInfo::default(), &[], &[], &[])
 }
 
 /// The name a top-level item introduces, if any (impls / imports: `None`).
@@ -78,41 +78,65 @@ pub fn check_module_with_imports(
     module: &Module,
     syms: &mut Symbols,
     imports: &ImportInfo,
-    std_items: &[Item],
+    stdlib_items: &[Item],
+    imported_items: &[Item],
+    imported_lets: &[rsl_syntax::ast::Stmt],
 ) -> CheckOutcome {
     let mut diags: Vec<Diagnostic> = Vec::new();
-    // Fold the stdlib modules' definitions into this module's `collect()`
-    // scope. `collect` sees `std_items ++ module.items` (stdlib items
-    // whose name the module already defines are dropped — the module's
-    // own definition wins). Body type-checking below still iterates only
-    // the module's own items.
+    // Fold the stdlib + imported-module definitions into this module's
+    // `collect()` scope. `collect` sees `(stdlib ++ imported) ++
+    // module.items`; folded items whose name the module already defines
+    // are dropped (the module's own definition wins). Body type-checking
+    // below still iterates only the module's own items.
+    //
+    // Phase 3: `stdlib_items` is built once per pipeline run and shared by
+    // reference across every module — no per-module re-clone of the whole
+    // stdlib; only the single intrinsic `collect`-merge clone remains.
     let merged_storage;
-    let collect_target: &Module = if std_items.is_empty() {
-        module
-    } else {
-        let own: std::collections::HashSet<rsl_syntax::SymbolId> =
-            module.items.iter().filter_map(item_name).collect();
-        let mut items: Vec<Item> = std_items
-            .iter()
-            .filter(|it| item_name(it).map(|n| !own.contains(&n)).unwrap_or(true))
-            .cloned()
-            .collect();
-        items.extend(module.items.iter().cloned());
-        merged_storage = Module {
-            items,
-            top_level: module.top_level.clone(),
-            span: module.span,
+    let collect_target: &Module =
+        if stdlib_items.is_empty() && imported_items.is_empty() {
+            module
+        } else {
+            let own: std::collections::HashSet<rsl_syntax::SymbolId> =
+                module.items.iter().filter_map(item_name).collect();
+            let mut items: Vec<Item> = stdlib_items
+                .iter()
+                .chain(imported_items.iter())
+                .filter(|it| {
+                    item_name(it).map(|n| !own.contains(&n)).unwrap_or(true)
+                })
+                .cloned()
+                .collect();
+            items.extend(module.items.iter().cloned());
+            merged_storage = Module {
+                items,
+                top_level: module.top_level.clone(),
+                span: module.span,
+            };
+            &merged_storage
         };
-        &merged_storage
-    };
     let defs = collect(collect_target, syms, &mut diags);
     let mut subst = Subst::new();
     let mut next_var: u32 = 0;
     let mut table = TyTable::default();
 
-    // Pass 1: type-check the module-load block (`module.top_level`). Its
-    // `let` bindings accumulate in the bottom scope of `cx.env` and become
-    // the module-level environment that functions inherit.
+    // Pass 1: type-check the module-load block. Imported `pub let` consts
+    // (Phase 2) are prepended so they bind before the module's own
+    // top-level code and land in `module_env`.
+    let eff_top_level;
+    let top_level: &rsl_syntax::ast::Block = if imported_lets.is_empty() {
+        &module.top_level
+    } else {
+        let mut stmts: Vec<rsl_syntax::ast::Stmt> = imported_lets.to_vec();
+        stmts.extend(module.top_level.stmts.iter().cloned());
+        eff_top_level = rsl_syntax::ast::Block {
+            id: module.top_level.id,
+            stmts,
+            trailing: module.top_level.trailing.clone(),
+            span: module.top_level.span,
+        };
+        &eff_top_level
+    };
     let module_env: std::collections::HashMap<rsl_syntax::SymbolId, Ty> = {
         let mut cx = InferCx {
             syms,
@@ -130,7 +154,7 @@ pub fn check_module_with_imports(
             declared_outlives: Vec::new(),
             impl_generics: crate::defs::GenericInventory::default(),
         };
-        cx.synth_top_level(&module.top_level);
+        cx.synth_top_level(top_level);
         cx.env.module_snapshot()
     };
 
@@ -1596,13 +1620,9 @@ impl<'a> InferCx<'a> {
                 return self.check_call_via_ty(&callee_ty, args, span);
             }
         };
-        if self.imports.from_names.contains(&name) {
-            // Imported function from another module — defer the check.
-            for a in args {
-                let _ = self.synth_expr(&a.value);
-            }
-            return Ty::Never;
-        }
+        // Phase 2: `from import` names are folded into the def map as real
+        // definitions, so cross-module calls fall through to the normal
+        // resolution paths below and are checked against real signatures.
         // Locally-bound callable (closure or fn value): type-check arguments
         // against the Ty::Fn signature when we have one; otherwise fall back
         // to a relaxed pass that still synthesizes arg types.
@@ -2537,9 +2557,11 @@ impl<'a> InferCx<'a> {
                 return Ty::Adt { id, name: e_name, args };
             }
         }
-        if self.imports.from_names.contains(&name) || self.imports.module_aliases.contains(&name) {
-            // Imported names are not yet in the def map; defer their type to
-            // runtime resolution.
+        // Module aliases (`import X as f`) name a qualified namespace, not a
+        // value — `f.member` access is resolved at runtime. `from import`
+        // names are folded into the def map (Phase 2) so they resolve above;
+        // reaching here means the name is genuinely undefined.
+        if self.imports.module_aliases.contains(&name) {
             return Ty::Never;
         }
         self.diags.push(Diagnostic::error(
