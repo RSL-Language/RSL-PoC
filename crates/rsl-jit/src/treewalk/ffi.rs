@@ -149,6 +149,7 @@ pub fn value_to_svalue(v: &Value, syms: &Symbols) -> Result<SValue, FfiError> {
         Value::Module { .. } => return Err(FfiError::NotMarshalable("module")),
         Value::Fn { .. } => return Err(FfiError::NotMarshalable("fn")),
         Value::Closure(_) => return Err(FfiError::NotMarshalable("closure")),
+        Value::Moved => return Err(FfiError::NotMarshalable("moved value")),
     })
 }
 

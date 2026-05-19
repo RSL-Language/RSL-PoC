@@ -1,6 +1,6 @@
 //! Item-level definitions collected before inference begins.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rsl_syntax::ast::{FnDef, Item, Module, TypeKind};
 use rsl_syntax::{Diagnostic, SymbolId, Symbols};
@@ -221,6 +221,10 @@ pub struct DefMap {
     builtin_hashmap: Option<(AdtId, SymbolId)>,
     /// `TraitId` of the `std.hash` `Hash` trait, if it was folded in.
     hash_trait: Option<TraitId>,
+    /// `TraitId` of the `std.ops` `Drop` trait, if it was folded in. Used
+    /// by the borrow checker to mark `Drop` types affine and by the
+    /// interpreter to run destructors at scope exit.
+    drop_trait: Option<TraitId>,
 }
 
 /// One free type alias. The target is stored as the parsed AST `TypeRef`
@@ -302,6 +306,74 @@ impl DefMap {
             imp.trait_id == Some(hash)
                 && matches!(&imp.self_ty, Ty::Adt { id: sid, .. } if *sid == id)
         })
+    }
+
+    /// `TraitId` of the `Drop` trait, if `std.ops` was folded in.
+    pub fn drop_trait(&self) -> Option<TraitId> {
+        self.drop_trait
+    }
+
+    /// True if the ADT `id` carries an `impl Drop` block directly.
+    pub fn adt_has_drop_impl(&self, id: AdtId) -> bool {
+        let Some(drop) = self.drop_trait else { return false };
+        self.impls.iter().any(|imp| {
+            imp.trait_id == Some(drop)
+                && matches!(&imp.self_ty, Ty::Adt { id: sid, .. } if *sid == id)
+        })
+    }
+
+    /// True if a value of `ty` needs drop-glue — it carries a `Drop` impl,
+    /// or transitively contains a field / element / payload type that does.
+    /// A type with this property is affine (move-only).
+    pub fn ty_needs_drop(&self, ty: &Ty) -> bool {
+        let mut seen = HashSet::new();
+        self.ty_needs_drop_inner(ty, &mut seen)
+    }
+
+    fn ty_needs_drop_inner(&self, ty: &Ty, seen: &mut HashSet<AdtId>) -> bool {
+        match ty {
+            Ty::Tuple(elems) => {
+                elems.iter().any(|t| self.ty_needs_drop_inner(t, seen))
+            }
+            Ty::Adt { id, args, .. } => {
+                if self.adt_has_drop_impl(*id) {
+                    return true;
+                }
+                // Recursive type — break the cycle (no Drop found on this path).
+                if !seen.insert(*id) {
+                    return false;
+                }
+                // Generic arguments — covers builtin `Vec<T>` / `HashMap<K, V>`
+                // and any `Foo<DropTy>` instantiation.
+                let in_args = args.iter().any(|a| {
+                    matches!(a, GenericTyArg::Ty(t) if self.ty_needs_drop_inner(t, seen))
+                });
+                if in_args {
+                    return true;
+                }
+                if let Some(s) = self.struct_by_id(*id) {
+                    if s.fields.iter().any(|(_, t)| self.ty_needs_drop_inner(t, seen)) {
+                        return true;
+                    }
+                }
+                if let Some(e) = self.enum_by_id(*id) {
+                    for v in &e.variants {
+                        let hit = v
+                            .tuple_fields
+                            .iter()
+                            .any(|t| self.ty_needs_drop_inner(t, seen))
+                            || v.record_fields
+                                .iter()
+                                .any(|(_, t)| self.ty_needs_drop_inner(t, seen));
+                        if hit {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     pub fn struct_by_id(&self, id: AdtId) -> Option<&StructInfo> {
@@ -1430,6 +1502,12 @@ pub fn collect(
     // `HashMap` key-bound checks can find `impl Hash` blocks.
     let hash_sym = syms.intern("Hash");
     map.hash_trait = map.get_trait(hash_sym).map(|t| t.id);
+
+    // Record the `Drop` trait id (from the folded-in `std.ops` crate) so the
+    // borrow checker can mark `Drop` types affine and the interpreter can
+    // run destructors at scope exit.
+    let drop_sym = syms.intern("Drop");
+    map.drop_trait = map.get_trait(drop_sym).map(|t| t.id);
 
     map
 }

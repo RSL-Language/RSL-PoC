@@ -25,6 +25,7 @@ use crate::env::{Subst, TyEnv};
 use crate::ty::{IntegerOrFloat, Ty, TyVar};
 
 use crate::outlives::OutlivesEnv;
+use crate::regions::{FnRegionInfo, RegionTable};
 use unify::{normalize_in_ty, unify, UnifyError};
 
 #[derive(Debug, Default)]
@@ -45,6 +46,8 @@ pub struct CheckOutcome {
     pub defs: DefMap,
     pub table: TyTable,
     pub diags: Vec<Diagnostic>,
+    /// Region/lifetime data for the flow-sensitive borrow checker.
+    pub region_table: RegionTable,
 }
 
 /// Names made visible to the module by `import` items. The type checker uses
@@ -119,6 +122,7 @@ pub fn check_module_with_imports(
     let mut subst = Subst::new();
     let mut next_var: u32 = 0;
     let mut table = TyTable::default();
+    let mut region_table = RegionTable::default();
 
     // Pass 1: type-check the module-load block. Imported `pub let` consts
     // (Phase 2) are prepended so they bind before the module's own
@@ -147,6 +151,7 @@ pub fn check_module_with_imports(
             diags: &mut diags,
             env: TyEnv::new(),
             next_var: &mut next_var,
+            region_table: &mut region_table,
             expected_return: Ty::Unit,
             self_ty: None,
             loop_break_tys: Vec::new(),
@@ -173,6 +178,7 @@ pub fn check_module_with_imports(
                     diags: &mut diags,
                     env: TyEnv::with_module(module_env.clone()),
                     next_var: &mut next_var,
+            region_table: &mut region_table,
                     expected_return: ret_of(&fn_signature(f, syms, &defs, &mut Vec::new())),
                     self_ty: None,
                     loop_break_tys: Vec::new(),
@@ -207,6 +213,7 @@ pub fn check_module_with_imports(
                             diags: &mut diags,
                             env: TyEnv::with_module(module_env.clone()),
                             next_var: &mut next_var,
+            region_table: &mut region_table,
                             expected_return: Ty::Unit,
                             self_ty: Some(self_ty.clone()),
                             loop_break_tys: Vec::new(),
@@ -232,6 +239,7 @@ pub fn check_module_with_imports(
                             diags: &mut diags,
                             env: TyEnv::with_module(module_env.clone()),
                             next_var: &mut next_var,
+            region_table: &mut region_table,
                             expected_return: Ty::Unit,
                             self_ty: Some(Ty::SelfTy),
                             loop_break_tys: Vec::new(),
@@ -269,8 +277,9 @@ pub fn check_module_with_imports(
         .map(|(id, ty)| (*id, subst.resolve(ty)))
         .collect();
     table.types = resolved;
+    region_table.region_high_water = next_var;
 
-    CheckOutcome { defs, table, diags }
+    CheckOutcome { defs, table, diags, region_table }
 }
 
 /// Map a binary operator to the conventional trait-method name used for
@@ -452,6 +461,8 @@ struct InferCx<'a> {
     diags: &'a mut Vec<Diagnostic>,
     env: TyEnv,
     next_var: &'a mut u32,
+    /// Region/lifetime data accumulated for the borrow checker.
+    region_table: &'a mut RegionTable,
     expected_return: Ty,
     /// `Self` substitution inside an impl method body.
     self_ty: Option<Ty>,
@@ -471,6 +482,14 @@ struct InferCx<'a> {
 }
 
 impl<'a> InferCx<'a> {
+    /// Allocate a fresh region inference variable. Region ids and type-var
+    /// ids share the `next_var` counter (distinct types ⇒ no collision).
+    fn fresh_region(&mut self) -> crate::ty::Region {
+        let r = crate::ty::Region::Var(crate::ty::RegionId(*self.next_var));
+        *self.next_var += 1;
+        r
+    }
+
     fn fresh(&mut self) -> TyVar {
         let v = TyVar(*self.next_var);
         *self.next_var += 1;
@@ -537,7 +556,19 @@ impl<'a> InferCx<'a> {
         for (longer, shorter) in &declared {
             self.outlives_env.add(*longer, *shorter);
         }
-        self.declared_outlives = declared;
+        self.declared_outlives = declared.clone();
+        // Record this function's placeholder regions + declared outlives
+        // for the borrow checker's `placeholder` / `known_placeholder_subset`
+        // facts.
+        let placeholders: Vec<crate::ty::Region> =
+            crate::defs::generics_inventory(&f.generics)
+                .lifetime_params
+                .iter()
+                .map(|(_, rid)| crate::ty::Region::Bound(*rid))
+                .collect();
+        self.region_table
+            .fn_regions
+            .insert(f.id, FnRegionInfo { placeholders, declared });
 
         // Push a fresh scope for parameters on top of the module scope (which
         // is already at the bottom of `self.env`). Parameters shadow module
@@ -559,6 +590,9 @@ impl<'a> InferCx<'a> {
         }
         let mut region_pairs: Vec<(crate::ty::Region, crate::ty::Region)> = Vec::new();
         unify::collect_region_constraints(self.defs, self.subst, &body_ty, &ret_ty, true, &mut region_pairs);
+        for (longer, shorter) in &region_pairs {
+            self.region_table.outlives(*longer, *shorter);
+        }
         for (longer, shorter) in region_pairs {
             if !self.outlives_env.holds(longer, shorter) {
                 self.diags.push(Diagnostic::error(
@@ -1236,17 +1270,21 @@ impl<'a> InferCx<'a> {
             ExprKind::Call { callee, args } => self.synth_call(callee, args, e.span),
             ExprKind::Ref(inner) => {
                 let inner_ty = self.synth_expr(inner);
+                let region = self.fresh_region();
+                self.region_table.set_node_region(e.id, region);
                 Ty::Ref {
                     mutable: crate::ty::Mutability::Shared,
-                    region: crate::ty::Region::Erased,
+                    region,
                     inner: Box::new(inner_ty),
                 }
             }
             ExprKind::RefMut(inner) => {
                 let inner_ty = self.synth_expr(inner);
+                let region = self.fresh_region();
+                self.region_table.set_node_region(e.id, region);
                 Ty::Ref {
                     mutable: crate::ty::Mutability::Mutable,
-                    region: crate::ty::Region::Erased,
+                    region,
                     inner: Box::new(inner_ty),
                 }
             }
@@ -2129,6 +2167,7 @@ impl<'a> InferCx<'a> {
         );
         for (longer, shorter) in region_pairs {
             self.outlives_env.add(longer, shorter);
+            self.region_table.outlives(longer, shorter);
         }
     }
 
@@ -2397,6 +2436,8 @@ impl<'a> InferCx<'a> {
                     vec![fn_ty(vec![], opt_t.clone())],
                     opt_t.clone(),
                 )),
+                "unwrap" => Some((vec![], t.clone())),
+                "unwrap_or" => Some((vec![t.clone()], t.clone())),
                 "unwrap_or_else" => {
                     Some((vec![fn_ty(vec![], t.clone())], t.clone()))
                 }
@@ -2405,6 +2446,7 @@ impl<'a> InferCx<'a> {
                     opt_t.clone(),
                 )),
                 "expect" => Some((vec![Ty::Str], t.clone())),
+                "is_some" | "is_none" => Some((vec![], Ty::Bool)),
                 "ok_or" => {
                     Some((vec![e.clone()], self.result_of(t.clone(), e.clone())))
                 }
@@ -2441,12 +2483,14 @@ impl<'a> InferCx<'a> {
                     )],
                     self.result_of(t.clone(), f.clone()),
                 )),
+                "unwrap" => Some((vec![], t.clone())),
                 "unwrap_or" => Some((vec![t.clone()], t.clone())),
                 "unwrap_or_else" => {
                     Some((vec![fn_ty(vec![e.clone()], t.clone())], t.clone()))
                 }
                 "expect" => Some((vec![Ty::Str], t.clone())),
                 "unwrap_err" => Some((vec![], e.clone())),
+                "is_ok" | "is_err" => Some((vec![], Ty::Bool)),
                 "ok" => Some((vec![], self.option_of(t.clone()))),
                 "err" => Some((vec![], self.option_of(e.clone()))),
                 _ => None,

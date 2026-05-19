@@ -36,15 +36,29 @@ pub struct HeaderParse {
     /// Byte offset (into the original source string) of the first byte after
     /// the `---\n` separator. Body starts here.
     pub body_offset: usize,
+    /// True iff the header's magic line is the *current* `MAGIC` version.
+    /// A header from an older toolchain still parses (so the body loads)
+    /// but is not treated as verified — it is re-checked and re-signed.
+    pub current: bool,
 }
 
 /// Magic line that introduces a verified header.
 pub const MAGIC: &str = "#!rsl/1.0 verified";
 
+/// True for any verified-header magic line, regardless of version
+/// (`#!rsl/<ver> verified`).
+fn is_header_magic(line: &str) -> bool {
+    line.starts_with("#!rsl/") && line.ends_with(" verified")
+}
+
 /// Try to parse a verified header. Returns `None` if the source does not
-/// start with the magic line. Malformed headers return `Some(Err(...))`.
+/// start with a magic line. Malformed headers return `Some(Err(...))`.
+/// Headers of *any* version are recognised — version-currency is reported
+/// via `HeaderParse::current`.
 pub fn try_parse(src: &str) -> Option<Result<HeaderParse, &'static str>> {
-    if !src.starts_with(MAGIC) {
+    let first = src.split_inclusive('\n').next().unwrap_or("");
+    let first = first.trim_end_matches(['\n', '\r']);
+    if !is_header_magic(first) {
         return None;
     }
     Some(parse_inner(src))
@@ -57,10 +71,12 @@ fn parse_inner(src: &str) -> Result<HeaderParse, &'static str> {
     let mut checker_pub: Option<VerifyingKey> = None;
 
     let mut cursor: usize = 0;
+    let mut current = true;
     for raw_line in src.split_inclusive('\n') {
         let line = raw_line.trim_end_matches(['\n', '\r']);
         cursor += raw_line.len();
-        if line == MAGIC {
+        if is_header_magic(line) {
+            current = line == MAGIC;
             continue;
         }
         if line == "---" {
@@ -71,7 +87,7 @@ fn parse_inner(src: &str) -> Result<HeaderParse, &'static str> {
                 checker_sig: checker_sig.ok_or("missing @checker-sig")?,
                 checker_pub: checker_pub.ok_or("missing @checker-pub")?,
             };
-            return Ok(HeaderParse { header, body_offset: cursor });
+            return Ok(HeaderParse { header, body_offset: cursor, current });
         }
         if let Some(rest) = line.strip_prefix('@') {
             let (key, val) = rest.split_once(' ').ok_or("malformed header line")?;

@@ -1,0 +1,25 @@
+// Generic `Drop`: destructors run at scope exit in reverse declaration
+// order; a moved value's destructor runs once, on its new owner.
+struct Guard {
+    id: Int,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        print("drop", self.id);
+    }
+}
+
+fn consume(g: Guard) {
+    print("consume", g.id);
+}
+
+fn main() {
+    let a = Guard { id: 1 };
+    let b = Guard { id: 2 };
+    print("body");
+    consume(Guard { id: 3 });
+    print("after consume");
+    let c = b;
+    print("moved b to c", c.id);
+}

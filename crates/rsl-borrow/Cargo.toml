@@ -9,3 +9,4 @@ description = "rsl ownership + Polonius borrow checker"
 rsl-syntax.workspace = true
 rsl-types.workspace = true
 thiserror.workspace = true
+polonius-engine.workspace = true

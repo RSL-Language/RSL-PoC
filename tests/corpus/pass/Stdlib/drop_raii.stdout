@@ -1,0 +1,7 @@
+body
+consume 3
+drop 3
+after consume
+moved b to c 2
+drop 2
+drop 1

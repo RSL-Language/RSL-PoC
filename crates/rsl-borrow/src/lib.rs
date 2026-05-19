@@ -1,27 +1,21 @@
-//! rsl-borrow: ownership + Polonius borrow check.
+//! rsl-borrow: flow-sensitive NLL + Polonius borrow checker.
 //!
-//! M2 baseline: a flow-insensitive ownership tracker on the AST. It catches
-//! the most common ownership bug — *use after move* — for heap-owned values
-//! (currently just `str`). It tracks which bindings have been moved out and
-//! flags any subsequent read.
+//! The module's AST is lowered to a basic-block MIR ([`mir`] / [`lower`]),
+//! from which Polonius input facts are generated ([`facts`]) and run
+//! through `polonius_engine`. The engine's loan / move / subset errors are
+//! mapped back to rsl diagnostics ([`diags`]).
 //!
-//! Limitations of the baseline:
-//!   - No region inference, no `'a` lifetimes, no aliasing rules — that arrives
-//!     when we wire in `polonius-engine` after the surface language gains
-//!     references in M3.
-//!   - Conditional moves (one branch moves, another doesn't) are merged
-//!     pessimistically: any branch moving is considered moved at the join.
-//!
-//! The M2 production path will be: build a MIR-like CFG in `mir.rs`, lower
-//! `CheckedModule -> Mir` in `lower.rs`, produce loan / region / variable-use
-//! facts in `facts.rs`, run `polonius_engine::Output::compute`, and reverse-map
-//! errors to spans. The current `check` is sufficient for the surface
-//! language M0-M3 expresses, and the spec acceptance corpus comes online
-//! in M3 alongside the references it relies on.
+//! Non-lexical: a borrow is live only between its creation and its last
+//! use, so `let r = &x; use(r); x = …;` is accepted. Inter-procedural:
+//! declared `'a` lifetimes and `where 'a: 'b` bounds are enforced via
+//! `subset` facts, surfacing lifetime mismatches as E0623.
 
 #![forbid(unsafe_code)]
 
 mod captures;
-mod ownership;
+mod diags;
+mod facts;
+mod lower;
+mod mir;
 
-pub use ownership::{check, BorrowDiagnostic};
+pub use diags::{check, BorrowDiagnostic};

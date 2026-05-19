@@ -1,0 +1,14 @@
+[package]
+name = "std-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl std.io: Read / Write / Seek / BufRead + Cursor + standard streams"
+
+[lib]
+name = "std_io"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rsl_abi.workspace = true
+rsl_abi_derive.workspace = true
