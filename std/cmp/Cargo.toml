@@ -1,0 +1,14 @@
+[package]
+name = "std-cmp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl std.cmp: Ordering enum + Ord / PartialOrd trait contracts"
+
+[lib]
+name = "std_cmp"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rsl_abi.workspace = true
+rsl_abi_derive.workspace = true

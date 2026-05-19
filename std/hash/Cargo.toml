@@ -1,0 +1,14 @@
+[package]
+name = "std-hash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl std.hash: the Hash trait contract for HashMap keys"
+
+[lib]
+name = "std_hash"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rsl_abi.workspace = true
+rsl_abi_derive.workspace = true

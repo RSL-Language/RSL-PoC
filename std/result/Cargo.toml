@@ -1,0 +1,14 @@
+[package]
+name = "std-result"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl std.result: Result<T, E> + Try / FromResidual impls"
+
+[lib]
+name = "std_result"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rsl_abi.workspace = true
+rsl_abi_derive.workspace = true

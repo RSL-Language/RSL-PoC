@@ -1,0 +1,13 @@
+[package]
+name = "std-prelude"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl standard prelude: auto-imported into every user .rsl module"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rsl_abi.workspace = true
+rsl_abi_derive.workspace = true
