@@ -1,0 +1,17 @@
+[package]
+name = "rsl-dylib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl dynamic library loader: dlopen + RootModule validation + .rsi parsing"
+
+[dependencies]
+rsl_abi.workspace = true
+rsl-syntax.workspace = true
+libloading.workspace = true
+blake3.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rsl-dylib-fixture = { path = "../rsl-dylib-fixture" }
+rsl-dylib-macro-fixture = { path = "../rsl-dylib-macro-fixture" }

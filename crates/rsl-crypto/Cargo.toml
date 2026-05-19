@@ -1,0 +1,15 @@
+[package]
+name = "rsl-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl crypto: blake3 hashing, ed25519 signing, verified header"
+
+[dependencies]
+rsl-syntax.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+bincode.workspace = true
+thiserror.workspace = true

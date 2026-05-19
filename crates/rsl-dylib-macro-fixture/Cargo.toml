@@ -1,0 +1,14 @@
+[package]
+name = "rsl-dylib-macro-fixture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "cdylib fixture exercising rsl_abi_derive (derive + attribute + declare_root!)"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rsl_abi.workspace = true
+rsl_abi_derive.workspace = true

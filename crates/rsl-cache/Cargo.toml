@@ -1,0 +1,16 @@
+[package]
+name = "rsl-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl on-disk content-addressed cache"
+
+[dependencies]
+rsl-crypto.workspace = true
+rsl-ir.workspace = true
+fs2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+rand_core.workspace = true

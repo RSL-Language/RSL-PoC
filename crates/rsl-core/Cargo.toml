@@ -1,0 +1,24 @@
+[package]
+name = "rsl-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl umbrella: Driver + Session + runtime + stdlib"
+
+[dependencies]
+rsl-syntax.workspace = true
+rsl-types.workspace = true
+rsl-borrow.workspace = true
+rsl-ir.workspace = true
+rsl-codegen.workspace = true
+rsl-jit.workspace = true
+rsl-crypto.workspace = true
+rsl-cache.workspace = true
+rsl-pkg.workspace = true
+rsl-dylib.workspace = true
+rsl_abi.workspace = true
+libloading.workspace = true
+ariadne.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+toml.workspace = true
