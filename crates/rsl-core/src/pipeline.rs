@@ -139,6 +139,7 @@ impl Stage for StaticCheckStage {
             rsl_borrow::check(
                 &module.ast,
                 &outcome.table,
+                &outcome.region_table,
                 &outcome.defs,
                 &cx.art.syms,
                 &mut cx.art.diags,

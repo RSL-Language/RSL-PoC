@@ -39,8 +39,15 @@ where
     match try_parse(src) {
         None => BootResult::Unverified { body: src },
         Some(Err(_)) => BootResult::Tampered { reason: "malformed verified header" },
-        Some(Ok(HeaderParse { header, body_offset })) => {
+        Some(Ok(HeaderParse { header, body_offset, current })) => {
             let body = &src[body_offset..];
+            if !current {
+                // Header written by an older toolchain version — strip it
+                // so the body parses, but treat the file as unverified so
+                // it is re-checked (and re-signed) under the current
+                // borrow checker.
+                return BootResult::Unverified { body };
+            }
             let actual = hash_body(body);
             if actual != header.ast_hash.0 {
                 return BootResult::Tampered { reason: "ast-hash mismatch" };

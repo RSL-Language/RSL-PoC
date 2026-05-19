@@ -1,0 +1,11 @@
+// NLL: a shared borrow is live only until its last use, so a later
+// `&mut` of the same variable is accepted. The previous lexical checker
+// kept `&x` live to end of scope and rejected this.
+fn main() {
+    let mut x: Int = 1;
+    let r: &Int = &x;
+    print(*r);
+    let m: &mut Int = &mut x;
+    *m = 9;
+    print(*m);
+}
