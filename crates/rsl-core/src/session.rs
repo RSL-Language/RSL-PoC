@@ -53,6 +53,17 @@ pub struct Artifacts {
     pub diags: Vec<Diagnostic>,
     /// Populated by `LoadStage`; every later stage assumes `Some`.
     pub graph: Option<crate::module_loader::ModuleGraph>,
+    /// Populated by `LoweringStage` (Phase 2): one `RModule` per module
+    /// in `graph.modules`, in matching order. Empty when `RSL_NO_RIR=1`
+    /// or before lowering runs — execution then falls back to AST eval.
+    pub rir_modules: Vec<rsl_ir::resolved::RModule>,
+    /// Populated by `StaticCheckStage`: one `CheckOutcome` per module in
+    /// `graph.modules`. `None` for stdlib modules (re-checked is skipped).
+    /// Consumed by `LoweringStage` to resolve `Field` offsets and method
+    /// targets statically — `[]` when the static stages were skipped
+    /// (Signed Fast-Run), in which case lowering falls back to dynamic
+    /// offsets exactly as before.
+    pub outcomes: Vec<Option<rsl_types::CheckOutcome>>,
 }
 
 impl Artifacts {
@@ -62,6 +73,8 @@ impl Artifacts {
             sources: SourceMap::new(),
             diags: Vec::new(),
             graph: None,
+            rir_modules: Vec::new(),
+            outcomes: Vec::new(),
         }
     }
 }

@@ -26,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 pub mod format;
+pub mod resolved;
 
 pub use format::{
     read_rir, write_rir, ReadError, RirBody, RirModule, SignedEnvelope,

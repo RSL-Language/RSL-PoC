@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use indexmap::IndexMap;
 use rsl_syntax::SymbolId;
 
-use super::value::{cell, cell_read, cell_write, Value, ValueCell};
+use super::value::{cell, cell_read, cell_write, recycle_cell, Value, ValueCell};
 
 /// A lexical scope. Bindings are kept in insertion order (`IndexMap`) so
 /// scope-exit drop-glue can run destructors in reverse declaration order.
@@ -64,9 +64,16 @@ impl Env {
         self.scopes.push(Scope::default());
     }
 
-    pub fn pop(&mut self) {
-        self.scopes.pop();
+    /// Pop the innermost scope, offering each binding's cell to the
+    /// free list. Used as the scope-exit path when the program defines
+    /// no `Drop` types — no destructors to run, but the cells are still
+    /// worth reclaiming. Allocates nothing (unlike `drain_scope`).
+    pub fn pop_recycle(&mut self) {
+        let scope = self.scopes.pop().expect("at least one scope");
         assert!(!self.scopes.is_empty(), "popped global scope");
+        for (_, c) in scope.bindings {
+            recycle_cell(c);
+        }
     }
 
     /// Pop the innermost scope and return its bindings in **reverse**

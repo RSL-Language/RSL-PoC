@@ -19,7 +19,8 @@ use rsl_syntax::{ModuleId, SymbolId, Symbols};
 use thiserror::Error;
 
 use super::env::Env;
-use super::value::{ClosureValue, EnumPayload, Value};
+use super::value::{vstr, ClosureValue, EnumPayload, Value, ValueCell};
+use super::vm::{build_chunks, Chunk, Op};
 
 /// Pre-interned identifiers for built-in functions, supplied by the caller.
 pub struct TreeWalkBuiltins {
@@ -143,6 +144,38 @@ pub struct TreeWalk<'a> {
     /// empty, the whole drop subsystem is a no-op — programs that define
     /// no destructors pay zero overhead.
     droppable_types: HashSet<SymbolId>,
+    /// String-literal cache: a literal `ExprKind::Str(sym)` resolves to a
+    /// shared `Rc<str>` allocated once, so re-evaluating the same literal
+    /// (e.g. inside a hot loop) is a refcount bump, not a fresh `String`.
+    str_cache: RefCell<HashMap<SymbolId, Rc<str>>>,
+    /// Module-level name resolution cache. A bare name that resolves past
+    /// the local environment to a module item — a function, unit struct,
+    /// or unit enum variant — yields a value that is invariant for a given
+    /// `(home, name)`. Memoizing it turns the per-access `HashMap` miss
+    /// chain in `resolve_name` into a single lookup; recursion and
+    /// repeated calls (`fib` resolving `fib` 400k times) stop re-walking
+    /// the module tables. Local bindings are resolved before this cache is
+    /// consulted, so shadowing is unaffected.
+    global_cache: RefCell<HashMap<(ModuleId, SymbolId), Value>>,
+    /// Compiled bytecode for VM-eligible functions, keyed by
+    /// `(module index, FnDef NodeId)`. Phase 4: a function whose body fits
+    /// the scalar / control-flow / call subset runs on the bytecode VM
+    /// (`run_chunk`) instead of recursive AST walking. Empty entry ⇒ the
+    /// function runs on the tree-walker.
+    chunks: HashMap<(u32, u32), Chunk>,
+    /// Resolved IR (Phase 2) — one `RModule` per source module, in
+    /// `ModuleId.0` order. `r_modules[home.0].funcs[idx]` is the RFunction
+    /// the corresponding `r_functions` entry points at.
+    r_modules: Vec<rsl_ir::resolved::RModule>,
+    /// `(home.0, FnDef.id.0)` → index into `r_modules[home.0].funcs`.
+    /// Only contains functions whose `RExprKind` tree is entirely within
+    /// the variant set `eval_rexpr` handles (see `rexpr_supported`).
+    r_functions: HashMap<(u32, u32), u32>,
+    /// Cranelift JIT — Phase 6. Compiles integer-only `RFunction`s on
+    /// first eligible call and caches native pointers. When disabled
+    /// (`RSL_NO_JIT=1`), the cache stays empty and every call falls
+    /// through to the RIR walker.
+    jit: crate::jit::JitState,
 }
 
 impl<'a> TreeWalk<'a> {
@@ -150,6 +183,7 @@ impl<'a> TreeWalk<'a> {
         modules: Vec<ModuleSlot<'a>>,
         syms: &'a Symbols,
         builtins: TreeWalkBuiltins,
+        rir_modules: Vec<rsl_ir::resolved::RModule>,
     ) -> Self {
         let n = modules.len();
         let mut state = Vec::with_capacity(n);
@@ -174,6 +208,31 @@ impl<'a> TreeWalk<'a> {
                 }
             }
         }
+        let chunks = build_chunks(&modules, syms);
+        // Phase 2: index every fully-supported `RFunction` so call_fn
+        // can dispatch on it. Functions with any unsupported RExprKind
+        // node stay on the AST evaluator.
+        let mut r_functions: HashMap<(u32, u32), u32> = HashMap::new();
+        for rm in &rir_modules {
+            let mi = rm.module_id.0;
+            for (fi, rf) in rm.funcs.iter().enumerate() {
+                if rblock_supported(&rf.body) {
+                    r_functions.insert((mi, rf.source_id.0), fi as u32);
+                }
+            }
+        }
+        let jit = crate::jit::JitState::new();
+        // Phase 6 S4: batch-compile every JIT-eligible function across
+        // all modules up front. Mutual recursion works because all
+        // candidates are `declare_function`'d before any one is
+        // `define_function`'d. After this, runtime `call_fn` hits
+        // are pure cache lookups (no per-call compile latency).
+        // `RSL_JIT_LAZY=1` skips batch and falls back to per-call
+        // `try_compile` in `call_fn` (also useful for differential
+        // tests that exercise the lazy path).
+        if std::env::var("RSL_JIT_LAZY").is_err() {
+            jit.compile_module_batch(&rir_modules, syms);
+        }
         Self {
             syms,
             modules,
@@ -186,7 +245,24 @@ impl<'a> TreeWalk<'a> {
             builtin_format: builtins.format,
             drop_sym,
             droppable_types,
+            str_cache: RefCell::new(HashMap::new()),
+            global_cache: RefCell::new(HashMap::new()),
+            chunks,
+            r_modules: rir_modules,
+            r_functions,
+            jit,
         }
+    }
+
+    /// Resolve a string-literal symbol to a shared `Rc<str>`, allocating
+    /// at most once per distinct literal across the whole run.
+    fn intern_str(&self, sym: SymbolId) -> Rc<str> {
+        if let Some(s) = self.str_cache.borrow().get(&sym) {
+            return s.clone();
+        }
+        let s: Rc<str> = Rc::from(self.syms.resolve(sym));
+        self.str_cache.borrow_mut().insert(sym, s.clone());
+        s
     }
 
     /// Initialize the entry module (and transitively its imports), then if
@@ -290,6 +366,42 @@ impl<'a> TreeWalk<'a> {
                 .map_err(|e| TreeWalkError::Type(format!("dylib call: {}", e)));
         }
 
+        // Phase 2 / Phase 4: positional, arity-matched calls dispatch
+        // to the RIR walker first (its slot-frame + tree-walk turned out
+        // empirically faster than the bytecode VM on the shared subset
+        // — confirmed by same-session A/B), with the bytecode VM as the
+        // fallback for functions the lowering pass didn't cover. Both
+        // tiers require no `Drop` types in scope.
+        if f.params.len() == args.len() && args.iter().all(|(name, _)| name.is_none())
+        {
+            if self.droppable_types.is_empty() {
+                if let Some(&fi) = self.r_functions.get(&(home.0, f.id.0)) {
+                    let rf =
+                        &self.r_modules[home.0 as usize].funcs[fi as usize];
+                    let argv: Vec<Value> =
+                        args.into_iter().map(|(_, v)| v).collect();
+                    // Phase 6: try the JIT first. `try_compile` is a
+                    // single lookup once the function has been seen
+                    // (blacklisted or cached); the hot path for an
+                    // int-only function bypasses the walker entirely.
+                    if let Some(entry) =
+                        self.jit.try_compile(home, rf, self.syms)
+                    {
+                        if let Some(v) =
+                            crate::jit::JitState::invoke(entry, &argv)
+                        {
+                            return Ok(v);
+                        }
+                    }
+                    return self.run_rfunction(rf, argv, home);
+                }
+            }
+            if let Some(chunk) = self.chunks.get(&(home.0, f.id.0)) {
+                let argv: Vec<Value> = args.into_iter().map(|(_, v)| v).collect();
+                return self.run_chunk(chunk, argv, home);
+            }
+        }
+
         // Resolve named + positional arguments into per-parameter slots.
         let n = f.params.len();
         let mut slots: Vec<Option<Value>> = (0..n).map(|_| None).collect();
@@ -376,6 +488,1748 @@ impl<'a> TreeWalk<'a> {
         }
     }
 
+    /// Execute a compiled `Chunk` with already-evaluated positional args.
+    /// The VM shares `Value`, `eval_binop`, and `call_fn` with the
+    /// tree-walker, so calls cross freely between the two tiers.
+    fn run_chunk(
+        &self,
+        chunk: &Chunk,
+        args: Vec<Value>,
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        // Register-based VM frame: a single `regs` vector indexed by
+        // `Reg`. The first `args.len()` regs hold the call arguments;
+        // the rest start at `Unit` and are written by
+        // `LoadConst`/`Move`/`Bin`/…. Pooled via `vec_acquire` so the
+        // recursion-heavy hot path reuses the buffer.
+        let mut regs =
+            crate::treewalk::value::vec_acquire(chunk.num_regs as usize);
+        regs.extend(args);
+        while regs.len() < chunk.num_regs as usize {
+            regs.push(Value::Unit);
+        }
+        let result = self.run_chunk_inner(chunk, &mut regs, home);
+        crate::treewalk::value::vec_recycle(regs);
+        result
+    }
+
+    /// Register-based dispatch loop. Split from `run_chunk` so the
+    /// wrapper recycles the frame on both `Ok` and `Err`.
+    fn run_chunk_inner(
+        &self,
+        chunk: &Chunk,
+        regs: &mut Vec<Value>,
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        let mut pc: usize = 0;
+        loop {
+            match &chunk.code[pc] {
+                Op::LoadConst { dst, idx } => {
+                    regs[*dst as usize] =
+                        chunk.consts[*idx as usize].clone();
+                }
+                Op::Move { dst, src } => {
+                    let v = regs[*src as usize].clone();
+                    regs[*dst as usize] = v;
+                }
+                Op::Bin { op, dst, lhs, rhs } => {
+                    let l = regs[*lhs as usize].clone();
+                    let r = regs[*rhs as usize].clone();
+                    regs[*dst as usize] = eval_binop(*op, l, r)?;
+                }
+                Op::Neg { dst, src } => {
+                    let v = regs[*src as usize].clone();
+                    regs[*dst as usize] = match v {
+                        Value::Int(n) => Value::Int(n.wrapping_neg()),
+                        Value::Float(x) => Value::Float(-x),
+                        other => {
+                            return Err(TreeWalkError::Type(format!(
+                                "cannot negate {}",
+                                other.type_name()
+                            )))
+                        }
+                    };
+                }
+                Op::Not { dst, src } => {
+                    let v = regs[*src as usize].clone();
+                    regs[*dst as usize] = match v {
+                        Value::Bool(b) => Value::Bool(!b),
+                        other => {
+                            return Err(TreeWalkError::Type(format!(
+                                "cannot apply `!` to {}",
+                                other.type_name()
+                            )))
+                        }
+                    };
+                }
+                Op::Jump { target } => {
+                    pc = *target;
+                    continue;
+                }
+                Op::JumpIfFalse { src, target } => match &regs[*src as usize] {
+                    Value::Bool(false) => {
+                        pc = *target;
+                        continue;
+                    }
+                    Value::Bool(true) => {}
+                    other => {
+                        return Err(TreeWalkError::Type(format!(
+                            "condition is not a bool: {}",
+                            other.type_name()
+                        )))
+                    }
+                },
+                Op::JumpIfTrue { src, target } => match &regs[*src as usize] {
+                    Value::Bool(true) => {
+                        pc = *target;
+                        continue;
+                    }
+                    Value::Bool(false) => {}
+                    other => {
+                        return Err(TreeWalkError::Type(format!(
+                            "condition is not a bool: {}",
+                            other.type_name()
+                        )))
+                    }
+                },
+                Op::Call { dst, callee, argbase, argc } => {
+                    let base = *argbase as usize;
+                    let n = *argc as usize;
+                    let mut argv = crate::treewalk::value::vec_acquire(n);
+                    for i in 0..n {
+                        argv.push(regs[base + i].clone());
+                    }
+                    let callee_sym = *callee;
+                    let dst_reg = *dst as usize;
+                    // `vm_call` consumes `argv` (some paths move it into
+                    // `Value::TupleStruct` / `EnumPayload::Tuple`), so the
+                    // pooled buffer is not returned for those paths.
+                    let v = self.vm_call(callee_sym, argv, home)?;
+                    regs[dst_reg] = v;
+                }
+                Op::Ret { src } => {
+                    return Ok(std::mem::replace(
+                        &mut regs[*src as usize],
+                        Value::Unit,
+                    ));
+                }
+            }
+            pc += 1;
+        }
+    }
+
+    /// Invoke a module-level callable by name with already-evaluated
+    /// positional arguments — the VM's `Op::Call` target. Mirrors the
+    /// `ExprKind::Path` callee branch of `eval_call`.
+    fn vm_call(
+        &self,
+        name: SymbolId,
+        argv: Vec<Value>,
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        if name == self.builtin_print {
+            builtin_print(&argv, false, self.syms);
+            return Ok(Value::Unit);
+        }
+        if name == self.builtin_eprint {
+            builtin_print(&argv, true, self.syms);
+            return Ok(Value::Unit);
+        }
+        if name == self.builtin_dbg {
+            builtin_print(&argv, true, self.syms);
+            return Ok(argv.into_iter().next().unwrap_or(Value::Unit));
+        }
+        if name == self.builtin_panic {
+            let mut msg = String::new();
+            for (i, a) in argv.iter().enumerate() {
+                if i > 0 {
+                    msg.push(' ');
+                }
+                msg.push_str(&a.to_string());
+            }
+            return Err(TreeWalkError::Type(format!("panic: {}", msg)));
+        }
+        if name == self.builtin_assert {
+            if !matches!(argv.first(), Some(Value::Bool(true))) {
+                return Err(TreeWalkError::Type("assertion failed".to_string()));
+            }
+            return Ok(Value::Unit);
+        }
+        if name == self.builtin_format {
+            return self.eval_format(&argv, home);
+        }
+        // Tuple-struct / tuple-variant constructors.
+        if self.modules[home.0 as usize].tuple_structs.contains(&name) {
+            return Ok(Value::TupleStruct { type_name: name, fields: argv });
+        }
+        if let Some((enum_name, variant)) = self.modules[home.0 as usize]
+            .enum_tuple_variants
+            .get(&name)
+            .copied()
+        {
+            return Ok(Value::EnumVariant {
+                enum_name,
+                variant,
+                payload: EnumPayload::Tuple(argv),
+            });
+        }
+        // Module-level function in the current module.
+        if let Some(f) = self.modules[home.0 as usize].funcs.get(&name).copied() {
+            let module_env =
+                self.state.borrow()[home.0 as usize].module_env.clone();
+            let named: Vec<(Option<SymbolId>, Value)> =
+                argv.into_iter().map(|v| (None, v)).collect();
+            return self.call_fn(f, home, named, Some(module_env));
+        }
+        // `from .x import name` re-export.
+        if let Some(&(tgt, original)) =
+            self.modules[home.0 as usize].from_imports.get(&name)
+        {
+            if !self.state.borrow()[tgt.0 as usize].initialized {
+                self.init_module(tgt)?;
+            }
+            if let Some(f) =
+                self.modules[tgt.0 as usize].funcs.get(&original).copied()
+            {
+                let module_env =
+                    self.state.borrow()[tgt.0 as usize].module_env.clone();
+                let named: Vec<(Option<SymbolId>, Value)> =
+                    argv.into_iter().map(|v| (None, v)).collect();
+                return self.call_fn(f, tgt, named, Some(module_env));
+            }
+        }
+        Err(TreeWalkError::Undefined(self.syms.resolve(name).to_string()))
+    }
+
+    // ─── Phase 2: resolved-IR walker ──────────────────────────────────
+    //
+    // `eval_rexpr` and friends evaluate `RExprKind` nodes against a flat
+    // slot-frame (`Vec<ValueCell>`) instead of walking the AST through a
+    // scope chain. `r_functions` only holds RFunctions whose body is
+    // fully covered by `rexpr_supported`, so reaching the catch-all
+    // arm in `eval_rexpr` would be an interpreter bug.
+
+    fn run_rfunction(
+        &self,
+        rf: &rsl_ir::resolved::RFunction,
+        args: Vec<Value>,
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        let n = rf.frame_size as usize;
+        let mut frame: Vec<crate::treewalk::value::ValueCell> =
+            Vec::with_capacity(n);
+        for v in args {
+            frame.push(crate::treewalk::value::cell(v));
+        }
+        while frame.len() < n {
+            frame.push(crate::treewalk::value::cell(Value::Unit));
+        }
+        // Top-level function: no enclosing closure captures.
+        let result =
+            self.eval_rexpr_block(&rf.body, &mut frame, &[], home);
+        // Reclaim the frame's cells (Phase 3 pool).
+        for c in frame {
+            crate::treewalk::value::recycle_cell(c);
+        }
+        match result {
+            Ok(v) => Ok(v),
+            Err(TreeWalkError::Return(v)) => Ok(v),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn eval_rexpr_block(
+        &self,
+        b: &rsl_ir::resolved::RBlock,
+        frame: &mut Vec<ValueCell>,
+        captures: &[ValueCell],
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        for stmt in &b.stmts {
+            self.eval_rstmt(stmt, frame, captures, home)?;
+        }
+        match &b.trailing {
+            Some(e) => self.eval_rexpr(e, frame, captures, home),
+            None => Ok(Value::Unit),
+        }
+    }
+
+    fn eval_rstmt(
+        &self,
+        s: &rsl_ir::resolved::RStmt,
+        frame: &mut Vec<ValueCell>,
+        captures: &[ValueCell],
+        home: ModuleId,
+    ) -> Result<(), TreeWalkError> {
+        use rsl_ir::resolved::RStmtKind;
+        match &s.kind {
+            RStmtKind::Let { slot, value, .. } => {
+                let v = self.eval_rexpr(value, frame, captures, home)?;
+                crate::treewalk::value::cell_write(
+                    &frame[*slot as usize],
+                    v,
+                );
+                Ok(())
+            }
+            RStmtKind::Expr(e) | RStmtKind::Semi(e) => {
+                self.eval_rexpr(e, frame, captures, home)?;
+                Ok(())
+            }
+            RStmtKind::LetElse { pat, bindings, value, diverging } => {
+                let v = self.eval_rexpr(value, frame, captures, home)?;
+                match self.try_match(pat, &v, home) {
+                    Some(map) => {
+                        for (name, slot) in bindings {
+                            if let Some(val) = map.get(name) {
+                                crate::treewalk::value::cell_write(
+                                    &frame[*slot as usize],
+                                    val.clone(),
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                    None => {
+                        // Diverging block must terminate via Return /
+                        // Break / Continue (control-flow error bubbles
+                        // up). If it falls through, the type-checker
+                        // missed a non-diverging branch — defensive.
+                        self.eval_rexpr_block(
+                            diverging, frame, captures, home,
+                        )?;
+                        Err(TreeWalkError::Type(
+                            "let-else diverging block did not diverge"
+                                .to_string(),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    fn eval_rexpr(
+        &self,
+        e: &rsl_ir::resolved::RExpr,
+        frame: &mut Vec<ValueCell>,
+        captures: &[ValueCell],
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        use rsl_ir::resolved::RExprKind as K;
+        use rsl_syntax::ast::{BinOp, UnOp};
+        match &e.kind {
+            K::Int(v) => Ok(Value::Int(*v as i64)),
+            K::Float(v) => Ok(Value::Float(*v)),
+            K::Bool(v) => Ok(Value::Bool(*v)),
+            K::Char(v) => Ok(Value::Char(*v)),
+            K::Str(s) => Ok(Value::Str(self.intern_str(*s))),
+            K::Unit => Ok(Value::Unit),
+            K::Local(slot) => Ok(crate::treewalk::value::cell_read(
+                &frame[*slot as usize],
+            )),
+            K::ModuleItem { name, .. } => {
+                self.resolve_module_item(*name, home)
+            }
+            K::Binary { op, lhs, rhs } => {
+                if *op == BinOp::And {
+                    let l = self.eval_rexpr(lhs, frame, captures, home)?;
+                    if matches!(l, Value::Bool(false)) {
+                        return Ok(Value::Bool(false));
+                    }
+                    return self.eval_rexpr(rhs, frame, captures, home);
+                }
+                if *op == BinOp::Or {
+                    let l = self.eval_rexpr(lhs, frame, captures, home)?;
+                    if matches!(l, Value::Bool(true)) {
+                        return Ok(Value::Bool(true));
+                    }
+                    return self.eval_rexpr(rhs, frame, captures, home);
+                }
+                let l = self.eval_rexpr(lhs, frame, captures, home)?;
+                let r = self.eval_rexpr(rhs, frame, captures, home)?;
+                // Operator overloading: a user-defined method on the
+                // LHS's type takes precedence over the built-in
+                // field-wise / scalar fallback (mirrors the AST path).
+                if let Some(method_name) = binop_method_name(*op) {
+                    if let Some(tag) = value_type_tag(&l) {
+                        if let Some(sym) = self.syms.lookup(method_name) {
+                            if let Some(f) = self.modules[home.0 as usize]
+                                .method_table
+                                .get(&(tag, sym))
+                                .copied()
+                            {
+                                let module_env = self.state.borrow()
+                                    [home.0 as usize]
+                                    .module_env
+                                    .clone();
+                                return self.call_fn(
+                                    f,
+                                    home,
+                                    vec![(None, l), (None, r)],
+                                    Some(module_env),
+                                );
+                            }
+                        }
+                    }
+                }
+                eval_binop(*op, l, r)
+            }
+            K::Unary { op, expr } => {
+                let v = self.eval_rexpr(expr, frame, captures, home)?;
+                match op {
+                    UnOp::Neg => match v {
+                        Value::Int(n) => Ok(Value::Int(n.wrapping_neg())),
+                        Value::Float(x) => Ok(Value::Float(-x)),
+                        other => Err(TreeWalkError::Type(format!(
+                            "cannot negate {}",
+                            other.type_name()
+                        ))),
+                    },
+                    UnOp::Not => match v {
+                        Value::Bool(b) => Ok(Value::Bool(!b)),
+                        other => Err(TreeWalkError::Type(format!(
+                            "cannot apply `!` to {}",
+                            other.type_name()
+                        ))),
+                    },
+                    UnOp::Deref => match v {
+                        Value::Ref { cell, projections, .. } => {
+                            Ok(crate::treewalk::value::resolve_projections(
+                                &crate::treewalk::value::cell_read(&cell),
+                                &projections,
+                            ))
+                        }
+                        other => Err(TreeWalkError::Type(format!(
+                            "cannot deref {}",
+                            other.type_name()
+                        ))),
+                    },
+                }
+            }
+            K::Block(b) => self.eval_rexpr_block(b, frame, captures, home),
+            K::If { cond, then_branch, else_branch } => {
+                let c = self.eval_rexpr(cond, frame, captures, home)?;
+                if matches!(c, Value::Bool(true)) {
+                    self.eval_rexpr_block(then_branch, frame, captures, home)
+                } else if let Some(eb) = else_branch {
+                    self.eval_rexpr_block(eb, frame, captures, home)
+                } else {
+                    Ok(Value::Unit)
+                }
+            }
+            K::While { cond, body } => {
+                loop {
+                    let c = self.eval_rexpr(cond, frame, captures, home)?;
+                    if !matches!(c, Value::Bool(true)) {
+                        break;
+                    }
+                    match self.eval_rexpr_block(body, frame, captures, home) {
+                        Ok(_) => {}
+                        Err(TreeWalkError::Continue) => continue,
+                        Err(TreeWalkError::Break(_)) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(Value::Unit)
+            }
+            K::Loop(body) => loop {
+                match self.eval_rexpr_block(body, frame, captures, home) {
+                    Ok(_) => {}
+                    Err(TreeWalkError::Continue) => continue,
+                    Err(TreeWalkError::Break(v)) => return Ok(v),
+                    Err(e) => return Err(e),
+                }
+            },
+            K::Break(opt) => {
+                let v = match opt {
+                    Some(e) => self.eval_rexpr(e, frame, captures, home)?,
+                    None => Value::Unit,
+                };
+                Err(TreeWalkError::Break(v))
+            }
+            K::Continue => Err(TreeWalkError::Continue),
+            K::Return(opt) => {
+                let v = match opt {
+                    Some(e) => self.eval_rexpr(e, frame, captures, home)?,
+                    None => Value::Unit,
+                };
+                Err(TreeWalkError::Return(v))
+            }
+            K::Assign { target, value } => {
+                // Local fast path (most common case).
+                if let K::Local(slot) = &target.kind {
+                    let v =
+                        self.eval_rexpr(value, frame, captures, home)?;
+                    crate::treewalk::value::cell_write(
+                        &frame[*slot as usize],
+                        v,
+                    );
+                    return Ok(Value::Unit);
+                }
+                // Otherwise resolve a writable place via projections.
+                let place = self
+                    .resolve_rir_place(target, frame, captures, home)?;
+                let Some((cell, projs)) = place else {
+                    return Err(TreeWalkError::Type(
+                        "assign target is not a place".into(),
+                    ));
+                };
+                let v = self.eval_rexpr(value, frame, captures, home)?;
+                crate::treewalk::value::write_through_projections(
+                    &cell, &projs, v,
+                );
+                Ok(Value::Unit)
+            }
+            K::Call { target, args } => {
+                let mut argv = Vec::with_capacity(args.len());
+                for a in args {
+                    if a.name.is_some() {
+                        return Err(TreeWalkError::Type(
+                            "named args in RIR Call not supported".into(),
+                        ));
+                    }
+                    argv.push(self.eval_rexpr(&a.value, frame, captures, home)?);
+                }
+                self.dispatch_call_target(target, argv, home)
+            }
+            K::TupleLit(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for it in items {
+                    out.push(self.eval_rexpr(it, frame, captures, home)?);
+                }
+                Ok(Value::Tuple(out))
+            }
+            K::ListLit(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for it in items {
+                    out.push(self.eval_rexpr(it, frame, captures, home)?);
+                }
+                Ok(Value::List(out))
+            }
+            K::MapLit(entries) => {
+                let mut m = indexmap::IndexMap::new();
+                for (k_expr, v_expr) in entries {
+                    let k = self.eval_rexpr(k_expr, frame, captures, home)?;
+                    let v = self.eval_rexpr(v_expr, frame, captures, home)?;
+                    let code = self.hash_key(&k, home)?;
+                    m.insert(
+                        crate::treewalk::value::HashedKey {
+                            code,
+                            key: Box::new(k),
+                        },
+                        v,
+                    );
+                }
+                Ok(Value::Map(Box::new(m)))
+            }
+            K::Index { base, index } => {
+                // Fast path: local list/tuple — borrow cell, clone one element.
+                if let K::Local(slot) = &base.kind {
+                    let idx_v = self.eval_rexpr(index, frame, captures, home)?;
+                    let fast: Option<Result<Value, TreeWalkError>> = {
+                        let g = frame[*slot as usize].borrow();
+                        match &*g {
+                            Value::List(items) | Value::Tuple(items) => {
+                                let i = as_index(&idx_v)?;
+                                let len = items.len();
+                                Some(items.get(i).cloned().ok_or_else(|| {
+                                    TreeWalkError::Type(format!(
+                                        "panic: index {} out of bounds (length {})",
+                                        i, len
+                                    ))
+                                }))
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(r) = fast {
+                        return r;
+                    }
+                    let base_v = crate::treewalk::value::cell_read(
+                        &frame[*slot as usize],
+                    )
+                    .deref_clone();
+                    return self.index_value(base_v, idx_v, home);
+                }
+                let base_v = self.eval_rexpr(base, frame, captures, home)?.deref_clone();
+                let idx_v = self.eval_rexpr(index, frame, captures, home)?;
+                self.index_value(base_v, idx_v, home)
+            }
+            K::Range { start, end, inclusive } => {
+                let s = match start {
+                    Some(e) => Some(self.eval_rexpr(e, frame, captures, home)?),
+                    None => None,
+                };
+                let ev = match end {
+                    Some(e) => Some(self.eval_rexpr(e, frame, captures, home)?),
+                    None => None,
+                };
+                let name_str = match (s.is_some(), ev.is_some(), *inclusive) {
+                    (true, true, false) => "Range",
+                    (true, true, true) => "RangeInclusive",
+                    (true, false, _) => "RangeFrom",
+                    (false, true, false) => "RangeTo",
+                    (false, true, true) => "RangeToInclusive",
+                    (false, false, _) => "RangeFull",
+                };
+                let type_name = self.syms.lookup(name_str).ok_or_else(|| {
+                    TreeWalkError::Undefined(format!(
+                        "range type `{}` not available",
+                        name_str
+                    ))
+                })?;
+                let mut fields: Vec<(SymbolId, Value)> = Vec::new();
+                if let (Some(sv), Some(start_sym)) =
+                    (s, self.syms.lookup("start"))
+                {
+                    fields.push((start_sym, sv));
+                }
+                if let (Some(ev2), Some(end_sym)) =
+                    (ev, self.syms.lookup("end"))
+                {
+                    fields.push((end_sym, ev2));
+                }
+                Ok(Value::Struct { type_name, fields: Box::new(fields) })
+            }
+            K::Field { base, name, offset } => {
+                // Path-based static dispatch: `EnumType.Variant` for
+                // unit / tuple variants reached via a type path.
+                if let K::ModuleItem { name: type_name, .. } = &base.kind
+                {
+                    let type_name = *type_name;
+                    let slot = &self.modules[home.0 as usize];
+                    let unit_match =
+                        slot.enum_unit_variants.iter().any(|(_, (e, v))| {
+                            *e == type_name && v == name
+                        });
+                    if unit_match {
+                        return Ok(Value::EnumVariant {
+                            enum_name: type_name,
+                            variant: *name,
+                            payload: EnumPayload::Unit,
+                        });
+                    }
+                    // Tuple variants normally arrive as `MethodCall`
+                    // (`Type.Variant(args)`), handled there.
+                }
+                // Fast path: local struct — borrow cell, clone one field.
+                // With a statically-resolved offset (≠ u32::MAX) this is
+                // a direct index; otherwise we fall back to the dense
+                // by-name scan.
+                if let K::Local(slot) = &base.kind {
+                    let g = frame[*slot as usize].borrow();
+                    if let Value::Struct { fields, .. } = &*g {
+                        if *offset != u32::MAX {
+                            if let Some((_, v)) =
+                                fields.get(*offset as usize)
+                            {
+                                return Ok(v.clone());
+                            }
+                        }
+                        return crate::treewalk::value::field_get(
+                            fields, *name,
+                        )
+                        .cloned()
+                        .ok_or_else(|| {
+                            TreeWalkError::Type(format!(
+                                "no field `{}`",
+                                self.syms.resolve(*name)
+                            ))
+                        });
+                    }
+                    // Drop guard, fall to slow path.
+                }
+                let base_v = self.eval_rexpr(base, frame, captures, home)?;
+                let derefed = match &base_v {
+                    Value::Ref { cell, projections, .. } => {
+                        crate::treewalk::value::resolve_projections(
+                            &crate::treewalk::value::cell_read(cell),
+                            projections,
+                        )
+                    }
+                    _ => base_v,
+                };
+                match derefed {
+                    Value::Struct { fields, .. } => {
+                        if *offset != u32::MAX {
+                            if let Some((_, v)) =
+                                fields.get(*offset as usize)
+                            {
+                                return Ok(v.clone());
+                            }
+                        }
+                        crate::treewalk::value::field_get(&fields, *name)
+                            .cloned()
+                            .ok_or_else(|| {
+                                TreeWalkError::Type(format!(
+                                    "no field `{}`",
+                                    self.syms.resolve(*name)
+                                ))
+                            })
+                    }
+                    Value::TupleStruct { fields, .. } => {
+                        let idx_str = self.syms.resolve(*name);
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            if idx < fields.len() {
+                                return Ok(fields[idx].clone());
+                            }
+                        }
+                        Err(TreeWalkError::Type(format!(
+                            "no field `{}` on tuple struct",
+                            idx_str
+                        )))
+                    }
+                    Value::EnumVariant { payload, .. } => match payload {
+                        EnumPayload::Struct(fields) => {
+                            crate::treewalk::value::field_get(&fields, *name)
+                                .cloned()
+                                .ok_or_else(|| TreeWalkError::Type(format!(
+                                    "no field `{}` on variant",
+                                    self.syms.resolve(*name)
+                                )))
+                        }
+                        EnumPayload::Tuple(fields) => {
+                            let idx_str = self.syms.resolve(*name);
+                            if let Ok(idx) = idx_str.parse::<usize>() {
+                                if idx < fields.len() {
+                                    return Ok(fields[idx].clone());
+                                }
+                            }
+                            Err(TreeWalkError::Type(format!(
+                                "no field `{}` on tuple variant",
+                                idx_str
+                            )))
+                        }
+                        EnumPayload::Unit => Err(TreeWalkError::Type(format!(
+                            "no field `{}` on unit variant",
+                            self.syms.resolve(*name)
+                        ))),
+                    },
+                    Value::Tuple(items) => {
+                        let idx_str = self.syms.resolve(*name);
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            if idx < items.len() {
+                                return Ok(items[idx].clone());
+                            }
+                        }
+                        Err(TreeWalkError::Type(format!(
+                            "no field `{}` on tuple",
+                            idx_str
+                        )))
+                    }
+                    Value::Module { exports, .. } => exports
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| TreeWalkError::Type(format!(
+                            "no export `{}` in module",
+                            self.syms.resolve(*name)
+                        ))),
+                    other => Err(TreeWalkError::Type(format!(
+                        "cannot access field `{}` on {}",
+                        self.syms.resolve(*name),
+                        other.type_name()
+                    ))),
+                }
+            }
+            K::MethodCall { receiver, method, args, target } => {
+                // Round-10: when the receiver is a static type / module
+                // name (`HashMap.new()`, `Cursor.new()`, `Option::None`,
+                // `MyType.assoc_fn(...)`), run path-based dispatch
+                // mirroring AST `eval_method_call` step 1-4 — no value
+                // eval of the receiver.
+                if let K::ModuleItem { name: type_name, .. } = &receiver.kind {
+                    let type_name = *type_name;
+                    let slot = &self.modules[home.0 as usize];
+                    // Tuple-variant constructor: `Some(x)` / `Pair(1,2)`.
+                    let tuple_variant = slot
+                        .enum_tuple_variants
+                        .iter()
+                        .any(|(_, (e, v))| *e == type_name && v == method);
+                    if tuple_variant {
+                        let mut argv = Vec::with_capacity(args.len());
+                        for a in args {
+                            argv.push(self.eval_rexpr(
+                                &a.value, frame, captures, home,
+                            )?);
+                        }
+                        return Ok(Value::EnumVariant {
+                            enum_name: type_name,
+                            variant: *method,
+                            payload: EnumPayload::Tuple(argv),
+                        });
+                    }
+                    // Unit-variant: `MyEnum::None` reached as method call
+                    // (rare; usually parses as path).
+                    let unit_variant = slot
+                        .enum_unit_variants
+                        .iter()
+                        .any(|(_, (e, v))| *e == type_name && v == method);
+                    if unit_variant {
+                        if !args.is_empty() {
+                            return Err(TreeWalkError::Type(format!(
+                                "unit variant `{}.{}` takes no arguments",
+                                self.syms.resolve(type_name),
+                                self.syms.resolve(*method)
+                            )));
+                        }
+                        return Ok(Value::EnumVariant {
+                            enum_name: type_name,
+                            variant: *method,
+                            payload: EnumPayload::Unit,
+                        });
+                    }
+                    // Built-in container constructors.
+                    let pname = self.syms.resolve(type_name).to_string();
+                    if pname == "Vec" || pname == "HashMap" {
+                        let mname = self.syms.resolve(*method).to_string();
+                        for a in args {
+                            let _ = self.eval_rexpr(
+                                &a.value, frame, captures, home,
+                            )?;
+                        }
+                        return match (pname.as_str(), mname.as_str()) {
+                            ("Vec", "new") | ("Vec", "with_capacity") => {
+                                Ok(Value::List(Vec::new()))
+                            }
+                            ("HashMap", "new")
+                            | ("HashMap", "with_capacity") => Ok(Value::Map(
+                                Box::new(indexmap::IndexMap::new()),
+                            )),
+                            _ => Err(TreeWalkError::Undefined(format!(
+                                "no associated function `{}` on `{}`",
+                                mname, pname
+                            ))),
+                        };
+                    }
+                    // Dylib associated fn (`Cursor.new(..)`, ...).
+                    if let Some(entry) =
+                        slot.dylib_methods.get(&(type_name, *method)).copied()
+                    {
+                        if entry.recv_kind == super::ffi::self_kind::NONE {
+                            let mut argv = Vec::with_capacity(args.len());
+                            for a in args {
+                                argv.push(self.eval_rexpr(
+                                    &a.value, frame, captures, home,
+                                )?);
+                            }
+                            return crate::treewalk::ffi::invoke(
+                                entry, argv, self.syms,
+                            )
+                            .map_err(|e| {
+                                TreeWalkError::Type(format!(
+                                    "dylib assoc fn: {}",
+                                    e
+                                ))
+                            });
+                        }
+                    }
+                    // User-defined associated fn via `method_table`.
+                    let is_type = slot
+                        .method_table
+                        .keys()
+                        .any(|(t, _)| *t == type_name);
+                    if is_type {
+                        let mut argv = Vec::with_capacity(args.len());
+                        for a in args {
+                            argv.push(self.eval_rexpr(
+                                &a.value, frame, captures, home,
+                            )?);
+                        }
+                        if let Some(f) = slot
+                            .method_table
+                            .get(&(type_name, *method))
+                            .copied()
+                        {
+                            let module_env = self.state.borrow()
+                                [home.0 as usize]
+                                .module_env
+                                .clone();
+                            let named: Vec<(Option<SymbolId>, Value)> =
+                                argv.into_iter().map(|v| (None, v)).collect();
+                            return self.call_fn(
+                                f,
+                                home,
+                                named,
+                                Some(module_env),
+                            );
+                        }
+                        return Err(TreeWalkError::Undefined(format!(
+                            "no associated function `{}` on type `{}`",
+                            self.syms.resolve(*method),
+                            self.syms.resolve(type_name)
+                        )));
+                    }
+                    // Not a type path — fall through to value-receiver
+                    // dispatch (might be e.g. a module `Module.fn(args)`,
+                    // handled by `Value::Module` arm of
+                    // `dispatch_method_for_place`).
+                }
+
+                // Value-receiver path: RIR-aware place + dispatch.
+                let place =
+                    self.resolve_rir_place(receiver, frame, captures, home)?;
+                let recv = match &place {
+                    Some((cell, projs)) => {
+                        crate::treewalk::value::read_place(cell, projs)
+                    }
+                    None => self.eval_rexpr(receiver, frame, captures, home)?,
+                };
+                let mut argv = Vec::with_capacity(args.len());
+                for a in args {
+                    if a.name.is_some() {
+                        return Err(TreeWalkError::Type(
+                            "named args in RIR MethodCall not supported".into(),
+                        ));
+                    }
+                    argv.push(self.eval_rexpr(&a.value, frame, captures, home)?);
+                }
+                let static_tag = match target {
+                    rsl_ir::resolved::MethodTarget::User { type_tag, .. } => {
+                        Some(*type_tag)
+                    }
+                    rsl_ir::resolved::MethodTarget::Dylib { type_tag } => {
+                        Some(*type_tag)
+                    }
+                    _ => None,
+                };
+                self.dispatch_method_for_place(
+                    place,
+                    recv,
+                    *method,
+                    argv,
+                    home,
+                    static_tag,
+                )
+            }
+            K::Try(inner) => {
+                use crate::treewalk::value::EnumPayload;
+                let v = self.eval_rexpr(inner, frame, captures, home)?;
+                let branch_sym = self.syms.lookup("branch").ok_or_else(|| {
+                    TreeWalkError::Type(
+                        "`branch` symbol not interned".into(),
+                    )
+                })?;
+                // `invoke_builtin_method` takes `&mut Env` only as
+                // an unused parameter — pass a throwaway.
+                let mut dummy = Env::new();
+                let cf =
+                    self.invoke_builtin_method(&v, branch_sym, &mut dummy, home)?;
+                match cf {
+                    Value::EnumVariant { enum_name, variant, payload }
+                        if self.syms.resolve(enum_name) == "ControlFlow" =>
+                    {
+                        let var_str = self.syms.resolve(variant);
+                        match (var_str, payload) {
+                            ("Continue", EnumPayload::Tuple(mut vs))
+                                if vs.len() == 1 =>
+                            {
+                                Ok(vs.remove(0))
+                            }
+                            ("Break", EnumPayload::Tuple(mut vs))
+                                if vs.len() == 1 =>
+                            {
+                                Err(TreeWalkError::Return(vs.remove(0)))
+                            }
+                            _ => Err(TreeWalkError::Type(format!(
+                                "`?`: malformed ControlFlow variant `{}`",
+                                var_str
+                            ))),
+                        }
+                    }
+                    other => Err(TreeWalkError::Type(format!(
+                        "`?`: `branch` must return ControlFlow, got {}",
+                        other.type_name()
+                    ))),
+                }
+            }
+            K::Capture(idx) => Ok(crate::treewalk::value::cell_read(
+                &captures[*idx as usize],
+            )),
+            K::Closure {
+                param_count,
+                frame_size,
+                captures: cap_sources,
+                takes_ownership,
+                body,
+            } => {
+                use rsl_ir::resolved::CaptureSource;
+                let mut cap_cells: Vec<ValueCell> =
+                    Vec::with_capacity(cap_sources.len());
+                for src in cap_sources {
+                    match src {
+                        CaptureSource::Local(slot) => {
+                            cap_cells.push(frame[*slot as usize].clone());
+                        }
+                        CaptureSource::Capture(idx) => {
+                            cap_cells.push(captures[*idx as usize].clone());
+                        }
+                    }
+                }
+                // RIR closures don't use the AST `body`/`captured` fields;
+                // they are populated with empty placeholders to keep the
+                // struct shape stable.
+                let dummy_body = rsl_syntax::ast::Expr {
+                    id: rsl_syntax::ast::NodeId::DUMMY,
+                    kind: rsl_syntax::ast::ExprKind::Tuple(Vec::new()),
+                    span: rsl_syntax::Span::DUMMY,
+                };
+                let cv = ClosureValue {
+                    home,
+                    params: Vec::new(),
+                    body: dummy_body,
+                    captured: HashMap::new(),
+                    takes_ownership: *takes_ownership,
+                    r_body: Some(Rc::new((**body).clone())),
+                    r_frame_size: *frame_size,
+                    r_captures: cap_cells,
+                    r_param_count: *param_count,
+                };
+                Ok(Value::Closure(Rc::new(cv)))
+            }
+            K::CallIndirect { callee, args } => {
+                let callee_v =
+                    self.eval_rexpr(callee, frame, captures, home)?;
+                let mut argv = Vec::with_capacity(args.len());
+                for a in args {
+                    if a.name.is_some() {
+                        return Err(TreeWalkError::Type(
+                            "named args in RIR CallIndirect not supported"
+                                .into(),
+                        ));
+                    }
+                    argv.push(self.eval_rexpr(
+                        &a.value, frame, captures, home,
+                    )?);
+                }
+                self.dispatch_value_call(callee_v, argv)
+            }
+            K::StructLit { type_name, fields } => {
+                let mut map: Vec<(SymbolId, Value)> =
+                    Vec::with_capacity(fields.len());
+                for (name, e) in fields {
+                    let v =
+                        self.eval_rexpr(e, frame, captures, home)?;
+                    map.push((*name, v));
+                }
+                Ok(Value::Struct {
+                    type_name: *type_name,
+                    fields: Box::new(map),
+                })
+            }
+            K::Ref(inner) => {
+                let place =
+                    self.resolve_rir_place(inner, frame, captures, home)?;
+                match place {
+                    Some((cell, projections)) => Ok(Value::Ref {
+                        mutable: false,
+                        cell,
+                        projections,
+                    }),
+                    // No place — fresh-cell anonymous borrow with the
+                    // evaluated value (mirrors AST `eval_borrow`
+                    // fallback for `&Foo::new()`).
+                    None => {
+                        let v = self
+                            .eval_rexpr(inner, frame, captures, home)?;
+                        Ok(Value::Ref {
+                            mutable: false,
+                            cell: crate::treewalk::value::cell(v),
+                            projections: Vec::new(),
+                        })
+                    }
+                }
+            }
+            K::RefMut(inner) => {
+                let place =
+                    self.resolve_rir_place(inner, frame, captures, home)?;
+                match place {
+                    Some((cell, projections)) => Ok(Value::Ref {
+                        mutable: true,
+                        cell,
+                        projections,
+                    }),
+                    None => Err(TreeWalkError::Type(
+                        "cannot take `&mut` of a temporary".into(),
+                    )),
+                }
+            }
+            K::CompoundAssign { op, target, value } => {
+                // Local fast path.
+                if let K::Local(slot) = &target.kind {
+                    let old = crate::treewalk::value::cell_read(
+                        &frame[*slot as usize],
+                    );
+                    let rhs =
+                        self.eval_rexpr(value, frame, captures, home)?;
+                    let result = eval_binop(*op, old, rhs)?;
+                    crate::treewalk::value::cell_write(
+                        &frame[*slot as usize],
+                        result,
+                    );
+                    return Ok(Value::Unit);
+                }
+                let place = self
+                    .resolve_rir_place(target, frame, captures, home)?;
+                let Some((cell, projs)) = place else {
+                    return Err(TreeWalkError::Type(
+                        "compound-assign target is not a place".into(),
+                    ));
+                };
+                let old = crate::treewalk::value::resolve_projections(
+                    &crate::treewalk::value::cell_read(&cell),
+                    &projs,
+                );
+                let rhs =
+                    self.eval_rexpr(value, frame, captures, home)?;
+                let result = eval_binop(*op, old, rhs)?;
+                crate::treewalk::value::write_through_projections(
+                    &cell, &projs, result,
+                );
+                Ok(Value::Unit)
+            }
+            K::Match { scrutinee, arms } => {
+                let v =
+                    self.eval_rexpr(scrutinee, frame, captures, home)?;
+                for arm in arms {
+                    let Some(bindings_map) =
+                        self.try_match(&arm.pat, &v, home)
+                    else {
+                        continue;
+                    };
+                    // Write bindings into the pre-allocated slots.
+                    for (name, slot) in &arm.bindings {
+                        if let Some(val) = bindings_map.get(name) {
+                            crate::treewalk::value::cell_write(
+                                &frame[*slot as usize],
+                                val.clone(),
+                            );
+                        }
+                    }
+                    if let Some(g) = &arm.guard {
+                        let gv = self
+                            .eval_rexpr(g, frame, captures, home)?;
+                        if !matches!(gv, Value::Bool(true)) {
+                            continue;
+                        }
+                    }
+                    return self
+                        .eval_rexpr(&arm.body, frame, captures, home);
+                }
+                Err(TreeWalkError::Type(
+                    "match: no arm matched the scrutinee (non-exhaustive at runtime)"
+                        .to_string(),
+                ))
+            }
+            // Variants the lowering pass emits but `eval_rexpr` doesn't
+            // yet handle — `rexpr_supported` keeps them out of
+            // `r_functions`, so reaching here is an interpreter bug.
+            _ => Err(TreeWalkError::Type(
+                "internal: unsupported RExprKind reached eval_rexpr".into(),
+            )),
+        }
+    }
+
+    /// Resolve a bare module-level name to its `Value` — mirrors
+    /// `resolve_name`'s module-level fall-through paths, reusing the
+    /// same memoization table so RIR and AST evaluators share a cache.
+    fn resolve_module_item(
+        &self,
+        name: SymbolId,
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        // Module-level `let` bindings (may be `let mut`, so read fresh
+        // — never cached). AST path's `resolve_name` step 1 catches
+        // these via `env.get` because the module env is the bottom
+        // scope; the RIR path has no env, so look them up here.
+        let module_env_value: Option<Value> = {
+            let st = self.state.borrow();
+            st[home.0 as usize]
+                .module_env
+                .get(&name)
+                .map(|c| crate::treewalk::value::cell_read(c))
+        };
+        if let Some(v) = module_env_value {
+            return Ok(v);
+        }
+        if let Some(v) = self.global_cache.borrow().get(&(home, name)) {
+            return Ok(v.clone());
+        }
+        let slot = &self.modules[home.0 as usize];
+        if let Some(target) = slot.module_aliases.get(&name).copied() {
+            self.init_module(target)?;
+            let exports =
+                self.state.borrow()[target.0 as usize].exports.clone();
+            return Ok(Value::Module {
+                id: target,
+                exports: Rc::new(exports),
+            });
+        }
+        if let Some((target, items)) = slot.group_aliases.get(&name).cloned() {
+            self.init_module(target)?;
+            let target_exports =
+                self.state.borrow()[target.0 as usize].exports.clone();
+            let mut restricted: HashMap<SymbolId, Value> = HashMap::new();
+            for (orig, exposed) in &items {
+                if let Some(v) = target_exports.get(orig) {
+                    restricted.insert(*exposed, v.clone());
+                }
+            }
+            return Ok(Value::Module {
+                id: target,
+                exports: Rc::new(restricted),
+            });
+        }
+        if let Some(&(target, original)) = slot.from_imports.get(&name) {
+            self.init_module(target)?;
+            if self.modules[target.0 as usize].funcs.contains_key(&original) {
+                return Ok(Value::Fn { home: target, name: original });
+            }
+            if let Some(v) =
+                self.state.borrow()[target.0 as usize].exports.get(&original)
+            {
+                return Ok(v.clone());
+            }
+        }
+        if slot.funcs.contains_key(&name) {
+            let v = Value::Fn { home, name };
+            self.global_cache
+                .borrow_mut()
+                .insert((home, name), v.clone());
+            return Ok(v);
+        }
+        if slot.unit_structs.contains(&name) {
+            let v = Value::UnitStruct { type_name: name };
+            self.global_cache
+                .borrow_mut()
+                .insert((home, name), v.clone());
+            return Ok(v);
+        }
+        if let Some(&(enum_name, variant)) =
+            slot.enum_unit_variants.get(&name)
+        {
+            let v = Value::EnumVariant {
+                enum_name,
+                variant,
+                payload: EnumPayload::Unit,
+            };
+            self.global_cache
+                .borrow_mut()
+                .insert((home, name), v.clone());
+            return Ok(v);
+        }
+        Err(TreeWalkError::Undefined(self.syms.resolve(name).to_string()))
+    }
+
+    /// Dispatch a RIR `Call` with already-evaluated positional args.
+    fn dispatch_call_target(
+        &self,
+        target: &rsl_ir::resolved::CallTarget,
+        argv: Vec<Value>,
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        use rsl_ir::resolved::{Builtin, CallTarget};
+        match target {
+            CallTarget::Builtin(b) => match b {
+                Builtin::Print => {
+                    builtin_print(&argv, false, self.syms);
+                    Ok(Value::Unit)
+                }
+                Builtin::Eprint => {
+                    builtin_print(&argv, true, self.syms);
+                    Ok(Value::Unit)
+                }
+                Builtin::Dbg => {
+                    builtin_print(&argv, true, self.syms);
+                    Ok(argv.into_iter().next().unwrap_or(Value::Unit))
+                }
+                Builtin::Panic => {
+                    let mut msg = String::new();
+                    for (i, a) in argv.iter().enumerate() {
+                        if i > 0 {
+                            msg.push(' ');
+                        }
+                        msg.push_str(&a.to_string());
+                    }
+                    Err(TreeWalkError::Type(format!("panic: {}", msg)))
+                }
+                Builtin::Assert => {
+                    if !matches!(argv.first(), Some(Value::Bool(true))) {
+                        return Err(TreeWalkError::Type(
+                            "assertion failed".to_string(),
+                        ));
+                    }
+                    Ok(Value::Unit)
+                }
+                Builtin::Format => self.eval_format(&argv, home),
+            },
+            // `Dynamic` reuses `vm_call` — it already handles the
+            // builtins / module fn / tuple ctor / from-import paths
+            // identically.
+            CallTarget::Dynamic { name } => {
+                self.vm_call(*name, argv, home)
+            }
+            CallTarget::ModuleFn { module, name } => {
+                if !self.state.borrow()[module.0 as usize].initialized {
+                    self.init_module(*module)?;
+                }
+                let f = self.modules[module.0 as usize]
+                    .funcs
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| {
+                        TreeWalkError::Undefined(
+                            self.syms.resolve(*name).to_string(),
+                        )
+                    })?;
+                let module_env =
+                    self.state.borrow()[module.0 as usize].module_env.clone();
+                let named: Vec<(Option<SymbolId>, Value)> =
+                    argv.into_iter().map(|v| (None, v)).collect();
+                self.call_fn(f, *module, named, Some(module_env))
+            }
+            CallTarget::TupleStruct { type_name } => {
+                Ok(Value::TupleStruct {
+                    type_name: *type_name,
+                    fields: argv,
+                })
+            }
+            CallTarget::TupleVariant { enum_name, variant } => {
+                Ok(Value::EnumVariant {
+                    enum_name: *enum_name,
+                    variant: *variant,
+                    payload: EnumPayload::Tuple(argv),
+                })
+            }
+        }
+    }
+
+    /// RIR-aware container-method dispatch — same logic as
+    /// `eval_container_method` but takes the receiver place
+    /// pre-resolved (RIR has no `&Expr` to walk for `resolve_place`).
+    fn eval_container_method_for_place(
+        &self,
+        place: Option<(
+            crate::treewalk::value::ValueCell,
+            Vec<crate::treewalk::value::Projection>,
+        )>,
+        probe: Value,
+        method: SymbolId,
+        argv: Vec<Value>,
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        let mname = self.syms.resolve(method).to_string();
+        let argv: Vec<Value> = argv.into_iter().map(|v| v.deref_clone()).collect();
+        let mutating = matches!(
+            mname.as_str(),
+            "push"
+                | "pop"
+                | "insert"
+                | "remove"
+                | "clear"
+                | "next"
+                | "sort"
+                | "sort_by"
+        );
+        if mutating {
+            if let Some((cell, projs)) = place {
+                let mut current = crate::treewalk::value::read_place(&cell, &projs);
+                let result =
+                    self.apply_container_method(&mut current, &mname, argv, home)?;
+                if projs.is_empty() {
+                    crate::treewalk::value::cell_write(&cell, current);
+                } else {
+                    crate::treewalk::value::write_through_projections(
+                        &cell, &projs, current,
+                    );
+                }
+                return Ok(result);
+            }
+        }
+        let mut current = probe;
+        self.apply_container_method(&mut current, &mname, argv, home)
+    }
+
+    /// RIR-aware mirror of `method_self_arg` — receiver place is
+    /// pre-resolved (`None` when there is no writable place, i.e. the
+    /// receiver was a temporary).
+    fn method_self_arg_for_place(
+        &self,
+        f: &FnDef,
+        place: Option<(
+            crate::treewalk::value::ValueCell,
+            Vec<crate::treewalk::value::Projection>,
+        )>,
+        probe: &Value,
+    ) -> Result<Option<Value>, TreeWalkError> {
+        let Some(first) = f.params.first() else {
+            return Ok(None);
+        };
+        if self.syms.resolve(first.name) != "self" {
+            return Ok(None);
+        }
+        use rsl_syntax::ast::TypeKind;
+        let kind = &first.ty.kind;
+        let self_arg = match kind {
+            TypeKind::SelfTy => probe.clone(),
+            TypeKind::Ref { inner, .. }
+                if matches!(inner.kind, TypeKind::SelfTy) =>
+            {
+                match place {
+                    Some((cell, projections)) => Value::Ref {
+                        mutable: false,
+                        cell,
+                        projections,
+                    },
+                    None => Value::Ref {
+                        mutable: false,
+                        cell: crate::treewalk::value::cell(probe.clone()),
+                        projections: Vec::new(),
+                    },
+                }
+            }
+            TypeKind::RefMut { inner, .. }
+                if matches!(inner.kind, TypeKind::SelfTy) =>
+            {
+                match place {
+                    Some((cell, projections)) => Value::Ref {
+                        mutable: true,
+                        cell,
+                        projections,
+                    },
+                    None => {
+                        return Err(TreeWalkError::Type(
+                            "cannot call `&mut self` method on a non-place receiver"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            _ => probe.clone(),
+        };
+        Ok(Some(self_arg))
+    }
+
+    /// Try the dylib / user-method / trait-default tables under a known
+    /// `tag`. Returns `Ok(Some(value))` on a hit; `Ok(None)` if no
+    /// table contained the `(tag, method)` pair so the caller can fall
+    /// through to autoderef. `argv` is borrowed; the helper clones it
+    /// into the callee only on a hit, so misses pay nothing extra.
+    fn try_dispatch_with_tag(
+        &self,
+        tag: SymbolId,
+        method: SymbolId,
+        probe: &Value,
+        place: &Option<(
+            crate::treewalk::value::ValueCell,
+            Vec<crate::treewalk::value::Projection>,
+        )>,
+        argv: &[Value],
+        home: ModuleId,
+    ) -> Result<Option<Value>, TreeWalkError> {
+        // Dylib FFI method first — `recv_kind::MUT` needs a writable
+        // place, others can be invoked from the cloned probe.
+        if let Some(entry) = self.modules[home.0 as usize]
+            .dylib_methods
+            .get(&(tag, method))
+            .copied()
+        {
+            use super::ffi::self_kind as sk;
+            if entry.recv_kind == sk::MUT {
+                let Some((cell, projs)) = place.clone() else {
+                    return Err(TreeWalkError::Type(format!(
+                        "`&mut self` method `{}` requires a place receiver",
+                        self.syms.resolve(method)
+                    )));
+                };
+                let recv_val =
+                    crate::treewalk::value::read_place(&cell, &projs);
+                let (new_self, result) = crate::treewalk::ffi::invoke_method(
+                    entry,
+                    recv_val,
+                    argv.to_vec(),
+                    self.syms,
+                )
+                .map_err(|e| TreeWalkError::Type(format!("dylib method: {}", e)))?;
+                if let Some(ns) = new_self {
+                    crate::treewalk::value::write_through_projections(
+                        &cell, &projs, ns,
+                    );
+                }
+                return Ok(Some(result));
+            } else {
+                let (_, result) = crate::treewalk::ffi::invoke_method(
+                    entry,
+                    probe.clone(),
+                    argv.to_vec(),
+                    self.syms,
+                )
+                .map_err(|e| TreeWalkError::Type(format!("dylib method: {}", e)))?;
+                return Ok(Some(result));
+            }
+        }
+        // User-defined method on the ADT.
+        if let Some(f) = self.modules[home.0 as usize]
+            .method_table
+            .get(&(tag, method))
+            .copied()
+        {
+            let self_receiver =
+                self.method_self_arg_for_place(f, place.clone(), probe)?;
+            let mut full_args: Vec<(Option<SymbolId>, Value)> =
+                Vec::with_capacity(argv.len() + 1);
+            if let Some(s) = self_receiver {
+                full_args.push((None, s));
+            }
+            for a in argv {
+                full_args.push((None, a.clone()));
+            }
+            let module_env = self.state.borrow()[home.0 as usize]
+                .module_env
+                .clone();
+            return self.call_fn(f, home, full_args, Some(module_env)).map(Some);
+        }
+        // Trait default body fallback.
+        let slot = &self.modules[home.0 as usize];
+        if let Some(traits) = slot.impl_traits.get(&tag) {
+            for trait_name in traits {
+                if let Some(f) = slot
+                    .trait_default_table
+                    .get(&(*trait_name, method))
+                    .copied()
+                {
+                    let self_receiver = self
+                        .method_self_arg_for_place(f, place.clone(), probe)?;
+                    let mut full_args: Vec<(Option<SymbolId>, Value)> =
+                        Vec::with_capacity(argv.len() + 1);
+                    if let Some(s) = self_receiver {
+                        full_args.push((None, s));
+                    }
+                    for a in argv {
+                        full_args.push((None, a.clone()));
+                    }
+                    let module_env = self.state.borrow()[home.0 as usize]
+                        .module_env
+                        .clone();
+                    return self
+                        .call_fn(f, home, full_args, Some(module_env))
+                        .map(Some);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// RIR-aware mirror of `eval_method_call`'s step 5+: receiver value
+    /// + writable place are already resolved. `static_tag` is the ADT
+    /// type tag the lowering pass recovered from the type checker —
+    /// when present, autoderef is skipped and dispatch goes straight to
+    /// that tag's method table (the runtime never wins the dispatch
+    /// race by re-discovering the type at every call).
+    fn dispatch_method_for_place(
+        &self,
+        place: Option<(
+            crate::treewalk::value::ValueCell,
+            Vec<crate::treewalk::value::Projection>,
+        )>,
+        recv: Value,
+        method: SymbolId,
+        argv: Vec<Value>,
+        home: ModuleId,
+        static_tag: Option<SymbolId>,
+    ) -> Result<Value, TreeWalkError> {
+        // Cross-module call through an import alias.
+        if let Value::Module { id: target, exports } = &recv {
+            if let Some(callee) = exports.get(&method).cloned() {
+                let _ = target;
+                return self.dispatch_value_call(callee, argv);
+            }
+            return Err(TreeWalkError::NotExported(
+                self.syms.resolve(method).to_string(),
+                target.0,
+            ));
+        }
+        // Built-in native methods (containers / str / Option-Result /
+        // scalar). These take precedence over user-defined dispatch.
+        //
+        // Optimization: when `recv` isn't a `Ref`, the previous
+        // `recv.deref_clone()` paid for a full Value clone before even
+        // looking at the variant. Borrow first; clone only when the
+        // built-in path actually fires.
+        let recv_view: &Value = match &recv {
+            Value::Ref { .. } => &recv, // borrow; deref happens below
+            other => other,
+        };
+        match recv_view {
+            Value::List(_) | Value::Map(_) | Value::Tuple(_) | Value::Iter(_) => {
+                let probe = recv.deref_clone();
+                return self.eval_container_method_for_place(
+                    place, probe, method, argv, home,
+                );
+            }
+            Value::Str(s) => {
+                let s = s.clone();
+                return self.eval_str_method(&s, self.syms.resolve(method), argv);
+            }
+            Value::EnumVariant { .. } => {
+                // Probe needed because the helper takes `&Value`; deref
+                // through any `&T` first so Option/Result methods are
+                // reached through references too.
+                let probe = recv.deref_clone();
+                let argv_d: Vec<Value> =
+                    argv.iter().map(|v| v.deref_clone()).collect();
+                if let Some(r) = self.eval_option_result_method(
+                    &probe,
+                    self.syms.resolve(method),
+                    &argv_d,
+                    home,
+                ) {
+                    return r;
+                }
+            }
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Char(_) => {
+                let probe = recv.clone();
+                let argv_d: Vec<Value> =
+                    argv.iter().map(|v| v.deref_clone()).collect();
+                if let Some(r) = self.eval_scalar_method(
+                    &probe,
+                    self.syms.resolve(method),
+                    &argv_d,
+                    home,
+                ) {
+                    return r;
+                }
+            }
+            _ => {}
+        }
+        // Static-tag fast path. The lowering pass recovered the
+        // receiver's ADT name from the type checker — bypass the
+        // `value_type_tag` match + the autoderef-loop driver, and head
+        // straight into the dispatch tables. Falls through to the slow
+        // path on miss (e.g., a trait whose default isn't recorded
+        // under this exact tag).
+        if let Some(tag) = static_tag {
+            let probe_owned;
+            let probe_ref: &Value = match &recv {
+                Value::Ref { cell, projections, .. } => {
+                    probe_owned = crate::treewalk::value::read_place(
+                        cell, projections,
+                    );
+                    &probe_owned
+                }
+                other => other,
+            };
+            if let Some(v) = self.try_dispatch_with_tag(
+                tag, method, probe_ref, &place, &argv, home,
+            )? {
+                return Ok(v);
+            }
+            // Static tag missed every table — fall through to autoderef.
+        }
+        // Slow path: autoderef chain + `value_type_tag` per step.
+        let mut probe = recv.clone();
+        for _ in 0..4 {
+            if let Some(tag) = value_type_tag(&probe) {
+                if let Some(v) = self.try_dispatch_with_tag(
+                    tag, method, &probe, &place, &argv, home,
+                )? {
+                    return Ok(v);
+                }
+            }
+            // Autoderef one level.
+            if let Value::Ref { cell, projections, .. } = &probe {
+                probe = crate::treewalk::value::resolve_projections(
+                    &crate::treewalk::value::cell_read(cell),
+                    projections,
+                );
+                continue;
+            }
+            break;
+        }
+        // `into_iter` identity fallback.
+        if self.syms.resolve(method) == "into_iter" && argv.is_empty() {
+            return Ok(recv);
+        }
+        Err(TreeWalkError::Undefined(format!(
+            "no method `{}` on receiver",
+            self.syms.resolve(method)
+        )))
+    }
+
+    /// Walk a `RExpr` receiver to a writable place. Mirrors AST
+    /// `resolve_place` but operates on the RIR slot-frame: locals come
+    /// from `frame[slot]`, captures from `captures[idx]`, and
+    /// `Field`/`Index` chains append `Projection` steps.
+    fn resolve_rir_place(
+        &self,
+        e: &rsl_ir::resolved::RExpr,
+        frame: &mut Vec<ValueCell>,
+        captures: &[ValueCell],
+        home: ModuleId,
+    ) -> Result<
+        Option<(ValueCell, Vec<crate::treewalk::value::Projection>)>,
+        TreeWalkError,
+    > {
+        use rsl_ir::resolved::RExprKind as K;
+        use crate::treewalk::value::{HashedKey, Projection};
+        match &e.kind {
+            K::Local(slot) => Ok(Some((
+                frame[*slot as usize].clone(),
+                Vec::new(),
+            ))),
+            K::Capture(idx) => Ok(Some((
+                captures[*idx as usize].clone(),
+                Vec::new(),
+            ))),
+            K::Field { base, name, .. } => {
+                let inner =
+                    self.resolve_rir_place(base, frame, captures, home)?;
+                let Some((cell, mut projs)) = inner else {
+                    return Ok(None);
+                };
+                projs.push(Projection::Field(*name));
+                Ok(Some((cell, projs)))
+            }
+            K::Index { base, index } => {
+                let inner =
+                    self.resolve_rir_place(base, frame, captures, home)?;
+                let Some((cell, mut projs)) = inner else {
+                    return Ok(None);
+                };
+                let idx_v =
+                    self.eval_rexpr(index, frame, captures, home)?;
+                let base_val = crate::treewalk::value::resolve_projections(
+                    &crate::treewalk::value::cell_read(&cell),
+                    &projs,
+                );
+                match base_val {
+                    Value::List(_) | Value::Tuple(_) => {
+                        let i = as_index(&idx_v)?;
+                        projs.push(Projection::Index(i));
+                    }
+                    Value::Map(_) => {
+                        let code = self.hash_key(&idx_v, home)?;
+                        projs.push(Projection::Key(HashedKey {
+                            code,
+                            key: Box::new(idx_v),
+                        }));
+                    }
+                    _ => return Ok(None),
+                }
+                Ok(Some((cell, projs)))
+            }
+            // `*ref` as a place — evaluate the inner expression, expect
+            // a `Value::Ref`, and use its cell + projection chain.
+            K::Unary { op: rsl_syntax::ast::UnOp::Deref, expr } => {
+                let v = self.eval_rexpr(expr, frame, captures, home)?;
+                if let Value::Ref { cell, projections, .. } = v {
+                    return Ok(Some((cell, projections)));
+                }
+                Ok(None)
+            }
+            // Other RExpr shapes are temporaries — no writable place.
+            _ => Ok(None),
+        }
+    }
+
     fn eval_block(&self, b: &Block, env: &mut Env, home: ModuleId) -> Result<Value, TreeWalkError> {
         env.push();
         let body = self.eval_block_body(b, env, home);
@@ -412,7 +2266,10 @@ impl<'a> TreeWalk<'a> {
     /// their owning scope drops them.
     fn run_scope_drops(&self, env: &mut Env, home: ModuleId) -> Result<(), TreeWalkError> {
         if self.droppable_types.is_empty() {
-            env.pop();
+            // No destructors anywhere — but still reclaim each binding's
+            // cell into the free list so the next `let`/call reuses it
+            // instead of heap-allocating.
+            env.pop_recycle();
             return Ok(());
         }
         let mut first_err: Option<TreeWalkError> = None;
@@ -441,7 +2298,7 @@ impl<'a> TreeWalk<'a> {
         match v {
             Value::Struct { type_name, fields } => {
                 self.droppable_types.contains(type_name)
-                    || fields.values().any(|f| self.value_needs_drop(f))
+                    || fields.iter().any(|(_, f)| self.value_needs_drop(f))
             }
             Value::TupleStruct { type_name, fields } => {
                 self.droppable_types.contains(type_name)
@@ -456,7 +2313,7 @@ impl<'a> TreeWalk<'a> {
                             items.iter().any(|i| self.value_needs_drop(i))
                         }
                         EnumPayload::Struct(fs) => {
-                            fs.values().any(|f| self.value_needs_drop(f))
+                            fs.iter().any(|(_, f)| self.value_needs_drop(f))
                         }
                     }
             }
@@ -512,7 +2369,7 @@ impl<'a> TreeWalk<'a> {
                 }
             }
             Value::Map(m) => {
-                for (k, val) in m {
+                for (k, val) in *m {
                     note(self.drop_value(*k.key, home, depth + 1), &mut first_err);
                     note(self.drop_value(val, home, depth + 1), &mut first_err);
                 }
@@ -522,7 +2379,7 @@ impl<'a> TreeWalk<'a> {
                     let snap = Value::Struct { type_name, fields: fields.clone() };
                     note(self.run_drop_method(snap, type_name, home), &mut first_err);
                 }
-                for (_, fv) in fields {
+                for (_, fv) in *fields {
                     note(self.drop_value(fv, home, depth + 1), &mut first_err);
                 }
             }
@@ -564,7 +2421,7 @@ impl<'a> TreeWalk<'a> {
                         }
                     }
                     EnumPayload::Struct(fs) => {
-                        for (_, fv) in fs {
+                        for (_, fv) in *fs {
                             note(self.drop_value(fv, home, depth + 1), &mut first_err);
                         }
                     }
@@ -1145,7 +3002,7 @@ impl<'a> TreeWalk<'a> {
                         Ok(Value::List(Vec::new()))
                     }
                     ("HashMap", "new") | ("HashMap", "with_capacity") => {
-                        Ok(Value::Map(indexmap::IndexMap::new()))
+                        Ok(Value::Map(Box::new(indexmap::IndexMap::new())))
                     }
                     _ => Err(TreeWalkError::Undefined(format!(
                         "no associated function `{}` on `{}`",
@@ -1466,7 +3323,7 @@ impl<'a> TreeWalk<'a> {
             ExprKind::Float(v) => Ok(Value::Float(*v)),
             ExprKind::Bool(v) => Ok(Value::Bool(*v)),
             ExprKind::Char(c) => Ok(Value::Char(*c)),
-            ExprKind::Str(sym) => Ok(Value::Str(self.syms.resolve(*sym).to_string())),
+            ExprKind::Str(sym) => Ok(Value::Str(self.intern_str(*sym))),
             ExprKind::Path(name) => self.resolve_name(*name, env, home),
             ExprKind::Assign { target, value } => {
                 let v = self.eval_moved(value, env, home)?;
@@ -1586,12 +3443,12 @@ impl<'a> TreeWalk<'a> {
             ExprKind::Ref(inner) => self.eval_borrow(inner, /*mutable=*/ false, env, home),
             ExprKind::RefMut(inner) => self.eval_borrow(inner, /*mutable=*/ true, env, home),
             ExprKind::StructLit { fields, name } => {
-                let mut map: StdHashMap<SymbolId, Value> = StdHashMap::new();
+                let mut map: Vec<(SymbolId, Value)> = Vec::with_capacity(fields.len());
                 for init in fields {
                     let v = self.eval_moved(&init.value, env, home)?;
-                    map.insert(init.name, v);
+                    map.push((init.name, v));
                 }
-                Ok(Value::Struct { type_name: *name, fields: map })
+                Ok(Value::Struct { type_name: *name, fields: Box::new(map) })
             }
             ExprKind::Field { base, name } => {
                 // `EnumType.Variant` — unit-variant access through the
@@ -1624,6 +3481,28 @@ impl<'a> TreeWalk<'a> {
                         )));
                     }
                 }
+                // Fast path: `local.field` where the local directly holds
+                // a struct — borrow the cell and clone just the one field
+                // instead of cloning the whole struct value.
+                if let ExprKind::Path(vname) = &base.kind {
+                    if let Some(c) = env.get_cell(*vname) {
+                        let g = c.borrow();
+                        if let Value::Struct { fields, .. } = &*g {
+                            return crate::treewalk::value::field_get(
+                                fields, *name,
+                            )
+                            .cloned()
+                            .ok_or_else(|| {
+                                TreeWalkError::Type(format!(
+                                    "no field `{}`",
+                                    self.syms.resolve(*name)
+                                ))
+                            });
+                        }
+                        // Non-struct (tuple struct / ref / module / …) —
+                        // drop the borrow and take the general path.
+                    }
+                }
                 let base_v = self.eval_expr(base, env, home)?;
                 // Auto-deref through `&T` / `&mut T` so `r.x` works.
                 let derefed = match &base_v {
@@ -1636,8 +3515,7 @@ impl<'a> TreeWalk<'a> {
                     _ => base_v,
                 };
                 match derefed {
-                    Value::Struct { fields, .. } => fields
-                        .get(name)
+                    Value::Struct { fields, .. } => crate::treewalk::value::field_get(&fields, *name)
                         .cloned()
                         .ok_or_else(|| TreeWalkError::Type(format!(
                             "no field `{}`",
@@ -1765,14 +3643,14 @@ impl<'a> TreeWalk<'a> {
                             name_str
                         ))
                     })?;
-                let mut fields: HashMap<SymbolId, Value> = HashMap::new();
+                let mut fields: Vec<(SymbolId, Value)> = Vec::new();
                 if let (Some(sv), Some(start_sym)) = (s, self.syms.lookup("start")) {
-                    fields.insert(start_sym, sv);
+                    fields.push((start_sym, sv));
                 }
                 if let (Some(ev), Some(end_sym)) = (e_v, self.syms.lookup("end")) {
-                    fields.insert(end_sym, ev);
+                    fields.push((end_sym, ev));
                 }
-                Ok(Value::Struct { type_name, fields })
+                Ok(Value::Struct { type_name, fields: Box::new(fields) })
             }
             ExprKind::Closure { params, body, captures, .. } => {
                 // Snapshot the current env into the closure. Only `move`
@@ -1787,6 +3665,10 @@ impl<'a> TreeWalk<'a> {
                     body: (**body).clone(),
                     captured,
                     takes_ownership: captures.takes_ownership,
+                    r_body: None,
+                    r_frame_size: 0,
+                    r_captures: Vec::new(),
+                    r_param_count: 0,
                 };
                 Ok(Value::Closure(Rc::new(cv)))
             }
@@ -1814,7 +3696,7 @@ impl<'a> TreeWalk<'a> {
                         vv,
                     );
                 }
-                Ok(Value::Map(m))
+                Ok(Value::Map(Box::new(m)))
             }
             ExprKind::Tuple(elements) => {
                 if elements.is_empty() {
@@ -1827,6 +3709,38 @@ impl<'a> TreeWalk<'a> {
                 Ok(Value::Tuple(items))
             }
             ExprKind::Index { base, index } => {
+                // Fast path: when the base is a local variable holding a
+                // list/tuple, borrow its cell and clone only the indexed
+                // element instead of cloning the whole container (the
+                // O(n²) cost behind indexed read loops).
+                if let ExprKind::Path(name) = &base.kind {
+                    if let Some(c) = env.get_cell(*name) {
+                        let idx_v = self.eval_expr(index, env, home)?.deref_clone();
+                        let fast: Option<Result<Value, TreeWalkError>> = {
+                            let g = c.borrow();
+                            match &*g {
+                                Value::List(items) | Value::Tuple(items) => {
+                                    let i = as_index(&idx_v)?;
+                                    let len = items.len();
+                                    Some(items.get(i).cloned().ok_or_else(|| {
+                                        TreeWalkError::Type(format!(
+                                            "panic: index {} out of bounds (length {})",
+                                            i, len
+                                        ))
+                                    }))
+                                }
+                                // Map / Ref / other — fall through.
+                                _ => None,
+                            }
+                        };
+                        if let Some(r) = fast {
+                            return r;
+                        }
+                        let base_v =
+                            crate::treewalk::value::cell_read(&c).deref_clone();
+                        return self.index_value(base_v, idx_v, home);
+                    }
+                }
                 let base_v = self.eval_expr(base, env, home)?.deref_clone();
                 let idx_v = self.eval_expr(index, env, home)?.deref_clone();
                 self.index_value(base_v, idx_v, home)
@@ -2057,7 +3971,7 @@ impl<'a> TreeWalk<'a> {
         let argv: Vec<Value> = argv.into_iter().map(|v| v.deref_clone()).collect();
         let str_arg = |i: usize| -> Result<&str, TreeWalkError> {
             match argv.get(i) {
-                Some(Value::Str(x)) => Ok(x.as_str()),
+                Some(Value::Str(x)) => Ok(&**x),
                 _ => Err(TreeWalkError::Type(format!(
                     "str method `{}` expects a str argument",
                     method
@@ -2079,21 +3993,21 @@ impl<'a> TreeWalk<'a> {
             "contains" => Ok(Value::Bool(s.contains(str_arg(0)?))),
             "starts_with" => Ok(Value::Bool(s.starts_with(str_arg(0)?))),
             "ends_with" => Ok(Value::Bool(s.ends_with(str_arg(0)?))),
-            "trim" => Ok(Value::Str(s.trim().to_string())),
-            "to_upper" => Ok(Value::Str(s.to_uppercase())),
-            "to_lower" => Ok(Value::Str(s.to_lowercase())),
-            "replace" => Ok(Value::Str(s.replace(str_arg(0)?, str_arg(1)?))),
+            "trim" => Ok(vstr(s.trim())),
+            "to_upper" => Ok(vstr(s.to_uppercase())),
+            "to_lower" => Ok(vstr(s.to_lowercase())),
+            "replace" => Ok(vstr(s.replace(str_arg(0)?, str_arg(1)?))),
             "repeat" => {
                 let n = int_arg(0)?.max(0) as usize;
-                Ok(Value::Str(s.repeat(n)))
+                Ok(vstr(s.repeat(n)))
             }
             "split" => Ok(Value::List(
                 s.split(str_arg(0)?)
-                    .map(|p| Value::Str(p.to_string()))
+                    .map(|p| vstr(p))
                     .collect(),
             )),
             "lines" => Ok(Value::List(
-                s.lines().map(|l| Value::Str(l.to_string())).collect(),
+                s.lines().map(|l| vstr(l)).collect(),
             )),
             "chars" => Ok(Value::List(s.chars().map(Value::Char).collect())),
             "char_at" => {
@@ -2109,7 +4023,7 @@ impl<'a> TreeWalk<'a> {
                 let b = int_arg(1)?.max(0) as usize;
                 let sub: String =
                     s.chars().skip(a).take(b.saturating_sub(a)).collect();
-                Ok(Value::Str(sub))
+                Ok(vstr(sub))
             }
             "parse_int" => Ok(self
                 .make_option(s.trim().parse::<i64>().ok().map(Value::Int))),
@@ -2474,7 +4388,7 @@ impl<'a> TreeWalk<'a> {
                         Ok(payload0)
                     } else {
                         let msg = match argv.first() {
-                            Some(Value::Str(s)) => s.clone(),
+                            Some(Value::Str(s)) => s.to_string(),
                             _ => "called `expect` on a `None` value".to_string(),
                         };
                         Err(TreeWalkError::Type(format!("panic: {}", msg)))
@@ -2545,7 +4459,7 @@ impl<'a> TreeWalk<'a> {
                         Ok(payload0)
                     } else {
                         let msg = match argv.first() {
-                            Some(Value::Str(s)) => s.clone(),
+                            Some(Value::Str(s)) => s.to_string(),
                             _ => "called `expect` on an `Err` value".to_string(),
                         };
                         Err(TreeWalkError::Type(format!("panic: {}", msg)))
@@ -2772,7 +4686,7 @@ impl<'a> TreeWalk<'a> {
                     let mut parts: Vec<String> = Vec::with_capacity(items.len());
                     for it in items.iter() {
                         match it {
-                            Value::Str(s) => parts.push(s.clone()),
+                            Value::Str(s) => parts.push(s.to_string()),
                             other => {
                                 return Err(TreeWalkError::Type(format!(
                                     "`join` expects a list of str, found {}",
@@ -2781,7 +4695,7 @@ impl<'a> TreeWalk<'a> {
                             }
                         }
                     }
-                    Ok(Value::Str(parts.join(&sep)))
+                    Ok(vstr(parts.join(&sep)))
                 }
                 _ => Err(TreeWalkError::Undefined(format!(
                     "no method `{}` on Vec",
@@ -3060,6 +4974,39 @@ impl<'a> TreeWalk<'a> {
         cv: Rc<ClosureValue>,
         args: Vec<Value>,
     ) -> Result<Value, TreeWalkError> {
+        // Phase 2 RIR closure path: flat frame + capture slice.
+        if cv.r_body.is_some() {
+            let expected = cv.r_param_count as usize;
+            if args.len() != expected {
+                return Err(TreeWalkError::Arity {
+                    expected,
+                    got: args.len(),
+                });
+            }
+            let n = cv.r_frame_size as usize;
+            let mut frame: Vec<ValueCell> = Vec::with_capacity(n);
+            for v in args {
+                frame.push(crate::treewalk::value::cell(v));
+            }
+            while frame.len() < n {
+                frame.push(crate::treewalk::value::cell(Value::Unit));
+            }
+            let body = cv.r_body.as_ref().unwrap();
+            let result = self.eval_rexpr(
+                body,
+                &mut frame,
+                &cv.r_captures,
+                cv.home,
+            );
+            for c in frame {
+                crate::treewalk::value::recycle_cell(c);
+            }
+            return match result {
+                Ok(v) => Ok(v),
+                Err(TreeWalkError::Return(v)) => Ok(v),
+                Err(e) => Err(e),
+            };
+        }
         if args.len() != cv.params.len() {
             return Err(TreeWalkError::Arity {
                 expected: cv.params.len(),
@@ -3084,8 +5031,14 @@ impl<'a> TreeWalk<'a> {
         env: &Env,
         home: ModuleId,
     ) -> Result<Value, TreeWalkError> {
-        // 1) Local / param / module env.
+        // 1) Local / param / module env. `env.get` already clones the
+        //    value out of its cell — return it directly (a second
+        //    `.clone()` here would copy the whole container again).
         if let Some(v) = env.get(name) {
+            return Ok(v);
+        }
+        // 1.5) Memoized module-level resolution — see `global_cache`.
+        if let Some(v) = self.global_cache.borrow().get(&(home, name)) {
             return Ok(v.clone());
         }
         let slot = &self.modules[home.0 as usize];
@@ -3126,21 +5079,27 @@ impl<'a> TreeWalk<'a> {
         // 4) Local fn — turn the name into a callable Value::Fn so it can
         //    be assigned, passed around, or invoked with `()`.
         if slot.funcs.contains_key(&name) {
-            return Ok(Value::Fn { home, name });
+            let v = Value::Fn { home, name };
+            self.global_cache.borrow_mut().insert((home, name), v.clone());
+            return Ok(v);
         }
         // 5) Unit struct: bare name → struct value.
         if slot.unit_structs.contains(&name) {
-            return Ok(Value::UnitStruct { type_name: name });
+            let v = Value::UnitStruct { type_name: name };
+            self.global_cache.borrow_mut().insert((home, name), v.clone());
+            return Ok(v);
         }
         // 6) Unit enum variant: bare name → variant value. For now we resolve
         //    a bare variant name into its enum when the variant name is
         //    unambiguous across this module's enums.
         if let Some(&(enum_name, variant)) = slot.enum_unit_variants.get(&name) {
-            return Ok(Value::EnumVariant {
+            let v = Value::EnumVariant {
                 enum_name,
                 variant,
                 payload: crate::treewalk::value::EnumPayload::Unit,
-            });
+            };
+            self.global_cache.borrow_mut().insert((home, name), v.clone());
+            return Ok(v);
         }
         Err(TreeWalkError::Undefined(self.syms.resolve(name).to_string()))
     }
@@ -3193,7 +5152,7 @@ impl<'a> TreeWalk<'a> {
                 }
             }
         }
-        Ok(Value::Str(out))
+        Ok(vstr(out))
     }
 
     /// Render one value under a parsed `FormatSpec`. Scalars render
@@ -3247,7 +5206,7 @@ impl<'a> TreeWalk<'a> {
                     let res =
                         self.invoke_builtin_method(v, m, &mut Env::new(), home)?;
                     let s = match res {
-                        Value::Str(s) => s,
+                        Value::Str(s) => s.to_string(),
                         other => format_value_to_string(&other, self.syms),
                     };
                     (fmt::apply_str_precision(&s, spec), 0)
@@ -3362,7 +5321,7 @@ fn walk_pattern(
             (LiteralPat::Int(p), Value::Int(x)) => (*p as i64) == *x,
             (LiteralPat::Bool(p), Value::Bool(x)) => *p == *x,
             (LiteralPat::Char(p), Value::Char(x)) => *p == *x,
-            (LiteralPat::Str(p), Value::Str(x)) => syms.resolve(*p) == x.as_str(),
+            (LiteralPat::Str(p), Value::Str(x)) => syms.resolve(*p) == &**x,
             _ => false,
         },
         PatternKind::Binding { name, .. } => {
@@ -3455,7 +5414,7 @@ fn walk_pattern(
                 }
                 let _ = slot;
                 for fp in fields {
-                    let Some(val) = vals.get(&fp.name) else {
+                    let Some(val) = crate::treewalk::value::field_get(vals, fp.name) else {
                         return false;
                     };
                     match &fp.pat {
@@ -3480,7 +5439,7 @@ fn walk_pattern(
                     return false;
                 };
                 for fp in fields {
-                    let Some(val) = vals.get(&fp.name) else {
+                    let Some(val) = crate::treewalk::value::field_get(vals, fp.name) else {
                         return false;
                     };
                     match &fp.pat {
@@ -3586,7 +5545,7 @@ fn literal_pat_to_value(lit: &LiteralPat, syms: &Symbols) -> Value {
         LiteralPat::Int(n) => Value::Int(*n as i64),
         LiteralPat::Bool(b) => Value::Bool(*b),
         LiteralPat::Char(c) => Value::Char(*c),
-        LiteralPat::Str(s) => Value::Str(syms.resolve(*s).to_string()),
+        LiteralPat::Str(s) => vstr(syms.resolve(*s)),
     }
 }
 
@@ -3606,6 +5565,141 @@ fn scalar_hash(v: &Value) -> i64 {
             h.finish() as i64
         }
         _ => 0,
+    }
+}
+
+// ─── Phase 2: RIR variant coverage predicates ─────────────────────────
+//
+// `TreeWalk::new` invokes these to decide which functions enter
+// `r_functions`. A function's body must be 100% inside the supported
+// set — partial coverage would force `eval_rexpr` to bail at runtime
+// and break the corpus.
+
+fn rblock_supported(b: &rsl_ir::resolved::RBlock) -> bool {
+    b.stmts.iter().all(rstmt_supported)
+        && b.trailing.as_ref().map_or(true, |e| rexpr_supported(e))
+}
+
+fn rstmt_supported(s: &rsl_ir::resolved::RStmt) -> bool {
+    use rsl_ir::resolved::RStmtKind;
+    match &s.kind {
+        RStmtKind::Let { value, .. } => rexpr_supported(value),
+        RStmtKind::Expr(e) | RStmtKind::Semi(e) => rexpr_supported(e),
+        RStmtKind::LetElse { value, diverging, .. } => {
+            rexpr_supported(value) && rblock_supported(diverging)
+        }
+    }
+}
+
+fn rexpr_supported(e: &rsl_ir::resolved::RExpr) -> bool {
+    use rsl_ir::resolved::RExprKind as K;
+    match &e.kind {
+        K::Int(_)
+        | K::Float(_)
+        | K::Bool(_)
+        | K::Char(_)
+        | K::Str(_)
+        | K::Unit
+        | K::Local(_)
+        | K::ModuleItem { .. }
+        | K::Continue => true,
+        K::Binary { lhs, rhs, .. } => {
+            rexpr_supported(lhs) && rexpr_supported(rhs)
+        }
+        K::Unary { expr, .. } => rexpr_supported(expr),
+        K::Block(b) => rblock_supported(b),
+        K::If { cond, then_branch, else_branch } => {
+            rexpr_supported(cond)
+                && rblock_supported(then_branch)
+                && else_branch.as_ref().map_or(true, |b| rblock_supported(b))
+        }
+        K::While { cond, body } => {
+            rexpr_supported(cond) && rblock_supported(body)
+        }
+        K::Loop(b) => rblock_supported(b),
+        K::Break(opt) => {
+            opt.as_ref().map_or(true, |e| rexpr_supported(e))
+        }
+        K::Return(opt) => {
+            opt.as_ref().map_or(true, |e| rexpr_supported(e))
+        }
+        // Round-9: Assign now accepts any supported place target —
+        // Local fast path, Field / Index chains via `resolve_rir_place`.
+        K::Assign { target, value } => {
+            rexpr_supported(target) && rexpr_supported(value)
+        }
+        K::Call { args, .. } => args
+            .iter()
+            .all(|a| a.name.is_none() && rexpr_supported(&a.value)),
+        // Phase 2 round-2: container / field / range / index coverage.
+        K::Field { base, .. } => rexpr_supported(base),
+        K::TupleLit(items) | K::ListLit(items) => {
+            items.iter().all(rexpr_supported)
+        }
+        K::MapLit(entries) => entries
+            .iter()
+            .all(|(k, v)| rexpr_supported(k) && rexpr_supported(v)),
+        K::Index { base, index } => {
+            rexpr_supported(base) && rexpr_supported(index)
+        }
+        K::Range { start, end, .. } => {
+            start.as_ref().map_or(true, |e| rexpr_supported(e))
+                && end.as_ref().map_or(true, |e| rexpr_supported(e))
+        }
+        // Phase 2 round-6: MethodCall on any supported receiver — the
+        // RIR walker resolves a writable place via `resolve_rir_place`
+        // (Local / Capture root, Field / Index chain) and falls back to
+        // a temporary for `&self` / by-value methods.
+        K::MethodCall { receiver, args, .. } => {
+            rexpr_supported(receiver)
+                && args
+                    .iter()
+                    .all(|a| a.name.is_none() && rexpr_supported(&a.value))
+        }
+        // Phase 2 round-3: closure literal + capture access + indirect
+        // call (through a local/captured value). Only 1-level capture
+        // chain is supported here — the lowering pass refuses nested
+        // closures, so every `CaptureSource` is `Local`.
+        K::Capture(_) => true,
+        K::Closure { body, captures, .. } => captures
+            .iter()
+            .all(|c| matches!(c, rsl_ir::resolved::CaptureSource::Local(_)))
+            && rexpr_supported(body),
+        K::CallIndirect { callee, args } => {
+            rexpr_supported(callee)
+                && args
+                    .iter()
+                    .all(|a| a.name.is_none() && rexpr_supported(&a.value))
+        }
+        // Phase 2 round-4: Match — pattern itself is AST-shaped
+        // (preserved in `RMatchArm.pat`), so `try_match` is reused as
+        // the matching engine. The scrutinee / guard / body must all
+        // be supported RExpr.
+        K::Match { scrutinee, arms } => {
+            rexpr_supported(scrutinee)
+                && arms.iter().all(|a| {
+                    a.guard.as_ref().map_or(true, |g| rexpr_supported(g))
+                        && rexpr_supported(&a.body)
+                })
+        }
+        // Phase 2 round-5/9: StructLit, Ref/RefMut, CompoundAssign all
+        // accept any supported subtree — `resolve_rir_place` walks
+        // Field / Index chains; Ref of a temporary falls through to a
+        // fresh-cell anonymous borrow.
+        K::StructLit { fields, .. } => {
+            fields.iter().all(|(_, e)| rexpr_supported(e))
+        }
+        K::Ref(inner) | K::RefMut(inner) => rexpr_supported(inner),
+        K::CompoundAssign { target, value, .. } => {
+            rexpr_supported(target) && rexpr_supported(value)
+        }
+        // Phase 2 round-7: `?` via `invoke_builtin_method("branch")` →
+        // `ControlFlow::{Continue, Break}`. Break residual propagates as
+        // a `Return` control-flow error.
+        K::Try(inner) => rexpr_supported(inner),
+        // Out of scope: TupleStructCtor (never produced — `Pair(1,2)` is
+        // lowered as `Call(TupleStruct)`).
+        K::TupleStructCtor { .. } => false,
     }
 }
 
@@ -3656,11 +5750,10 @@ fn format_value(out: &mut String, v: &Value, syms: &Symbols) {
             out.push_str(syms.resolve(*type_name));
             out.push_str(" { ");
             let mut first = true;
-            // Iteration order of HashMap is non-deterministic; sort by
-            // resolved name for stable output.
-            let mut entries: Vec<(&rsl_syntax::SymbolId, &Value)> = fields.iter().collect();
-            entries.sort_by_key(|(k, _)| syms.resolve(**k));
-            for (k, val) in entries {
+            // Now that fields are stored in declaration order, just walk
+            // them as-is — no sort needed. Stable across runs because
+            // construction always follows declaration order.
+            for (k, val) in fields.iter() {
                 if !first {
                     out.push_str(", ");
                 }
@@ -3708,10 +5801,7 @@ fn format_value(out: &mut String, v: &Value, syms: &Symbols) {
                 EnumPayload::Struct(fs) => {
                     out.push_str(" { ");
                     let mut first = true;
-                    let mut entries: Vec<(&rsl_syntax::SymbolId, &Value)> =
-                        fs.iter().collect();
-                    entries.sort_by_key(|(k, _)| syms.resolve(**k));
-                    for (k, val) in entries {
+                    for (k, val) in fs.iter() {
                         if !first {
                             out.push_str(", ");
                         }
@@ -3940,7 +6030,7 @@ fn eval_binop(op: BinOp, l: Value, r: Value) -> Result<Value, TreeWalkError> {
             let mut s = String::with_capacity(a.len() + b.len());
             s.push_str(&a);
             s.push_str(&b);
-            Ok(Str(s))
+            Ok(vstr(s))
         }
 
         (BinOp::Eq, a, b) => Ok(Bool(values_eq(a, b))),
@@ -3971,7 +6061,10 @@ fn values_eq(a: &Value, b: &Value) -> bool {
         (Struct { type_name: ta, fields: fa }, Struct { type_name: tb, fields: fb }) => {
             ta == tb
                 && fa.len() == fb.len()
-                && fa.iter().all(|(k, v)| fb.get(k).map_or(false, |w| values_eq(v, w)))
+                && fa.iter().all(|(k, v)| {
+                    crate::treewalk::value::field_get(fb, *k)
+                        .map_or(false, |w| values_eq(v, w))
+                })
         }
         (
             TupleStruct { type_name: ta, fields: fa },
@@ -3997,7 +6090,10 @@ fn values_eq(a: &Value, b: &Value) -> bool {
                 }
                 (EnumPayload::Struct(xs), EnumPayload::Struct(ys)) => {
                     xs.len() == ys.len()
-                        && xs.iter().all(|(k, v)| ys.get(k).map_or(false, |w| values_eq(v, w)))
+                        && xs.iter().all(|(k, v)| {
+                            crate::treewalk::value::field_get(ys, *k)
+                                .map_or(false, |w| values_eq(v, w))
+                        })
                 }
                 _ => false,
             }

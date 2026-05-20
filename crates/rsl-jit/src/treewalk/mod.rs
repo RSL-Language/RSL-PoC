@@ -9,6 +9,7 @@ mod env;
 mod eval;
 pub mod ffi;
 mod format;
+mod vm;
 
 pub use value::Value;
 pub use eval::{ModuleSlot, TreeWalk, TreeWalkBuiltins, TreeWalkError};

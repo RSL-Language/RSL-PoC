@@ -19,7 +19,7 @@ use rsl_crypto::{sign_and_rewrite, AstHash};
 use crate::diag_render::render;
 use crate::driver::{
     build_import_info, build_slots, default_target_triple, gather_imports,
-    gather_stdlib, gather_stdlib_excluding, validate_exports,
+    gather_stdlib, validate_exports,
 };
 use crate::metrics::PipelineMetrics;
 use crate::module_loader::{load_graph, ModuleGraph};
@@ -113,25 +113,30 @@ impl Stage for StaticCheckStage {
     fn run(&self, cx: &mut PipelineCx) -> StageResult {
         let graph = cx.art.graph.as_ref().expect("graph loaded");
         // Phase 3: the stdlib item set is identical for every *user*
-        // module — build it once and share it by reference. A stdlib
-        // module gets a self-excluded copy (rare; ~8 modules).
+        // module — build it once and share it by reference.
         let stdlib_shared = gather_stdlib(graph);
+        // Per-module check outcomes are retained for `LoweringStage`
+        // (static `Field` offsets and method targets). One slot per
+        // entry in `graph.modules`; `None` for skipped stdlib modules.
+        let mut outcomes: Vec<Option<rsl_types::CheckOutcome>> =
+            Vec::with_capacity(graph.modules.len());
         for module in &graph.modules {
+            // Phase 5: stdlib modules are compiler build artifacts. Their
+            // cdylibs were validated when the compiler was built, and each
+            // dylib's `rsi_hash` is verified on load — re-type-checking
+            // and borrow-checking the synthesized stdlib source on every
+            // run is pure startup overhead, so trust it and skip.
+            if graph.stdlib_modules.contains(&module.id) {
+                outcomes.push(None);
+                continue;
+            }
             let info = build_import_info(module, graph);
             let imported = gather_imports(graph, module, &info);
-            let own_stdlib;
-            let stdlib_items: &[rsl_syntax::ast::Item] =
-                if graph.stdlib_modules.contains(&module.id) {
-                    own_stdlib = gather_stdlib_excluding(graph, Some(module.id));
-                    &own_stdlib
-                } else {
-                    &stdlib_shared
-                };
             let mut outcome = rsl_types::check_module_with_imports(
                 &module.ast,
                 &mut cx.art.syms,
                 &info,
-                stdlib_items,
+                &stdlib_shared,
                 &imported.items,
                 &imported.lets,
             );
@@ -144,7 +149,9 @@ impl Stage for StaticCheckStage {
                 &cx.art.syms,
                 &mut cx.art.diags,
             );
+            outcomes.push(Some(outcome));
         }
+        cx.art.outcomes = outcomes;
         if !cx.art.diags.is_empty() {
             for d in &cx.art.diags {
                 eprint!("{}", render(d, &cx.art.sources));
@@ -200,6 +207,61 @@ impl Stage for SigningStage {
     }
 }
 
+/// Lower each module's optimized AST to the resolved IR (Phase 2).
+/// Produces one `RModule` per `graph.modules`, in matching order. The
+/// interpreter consumes the RIR for any function the lowering pass
+/// covered fully; the rest stay on the AST evaluator. `RSL_NO_RIR=1`
+/// disables this stage and forces full AST evaluation.
+pub struct LoweringStage;
+impl Stage for LoweringStage {
+    fn name(&self) -> &'static str {
+        "lowering"
+    }
+    fn run(&self, cx: &mut PipelineCx) -> StageResult {
+        if std::env::var("RSL_NO_RIR").is_ok() {
+            cx.art.rir_modules.clear();
+            return StageResult::proceed();
+        }
+        let graph = cx.art.graph.as_ref().expect("graph loaded");
+        let outcomes = &cx.art.outcomes;
+        let mut out = Vec::with_capacity(graph.modules.len());
+        for (idx, module) in graph.modules.iter().enumerate() {
+            // Outcome may be absent — Signed Fast-Run skipped the static
+            // stages, or this is a stdlib module. Lowering then falls
+            // back to dynamic (name-keyed) field/method resolution
+            // exactly as before; correctness is unaffected.
+            let outcome = outcomes.get(idx).and_then(|o| o.as_ref());
+            let rm = rsl_codegen::lower_module(
+                &module.ast,
+                module.id,
+                &cx.art.syms,
+                outcome,
+            );
+            out.push(rm);
+        }
+        cx.art.rir_modules = out;
+        StageResult::proceed()
+    }
+}
+
+/// Constant-fold + dead-code-eliminate every module's AST before
+/// execution. Runs *after* signing — the signature binds the canonical
+/// source AST, so optimizing here leaves on-disk signatures valid while
+/// the interpreter still runs the faster, folded AST.
+pub struct OptimizeStage;
+impl Stage for OptimizeStage {
+    fn name(&self) -> &'static str {
+        "optimize"
+    }
+    fn run(&self, cx: &mut PipelineCx) -> StageResult {
+        let graph = cx.art.graph.as_mut().expect("graph loaded");
+        for module in &mut graph.modules {
+            rsl_codegen::optimize_module(&mut module.ast);
+        }
+        StageResult::proceed()
+    }
+}
+
 /// Build interpreter slots and run the entry module.
 pub struct ExecutionStage;
 impl Stage for ExecutionStage {
@@ -217,7 +279,9 @@ impl Stage for ExecutionStage {
         };
         let graph = cx.art.graph.as_ref().expect("graph loaded");
         let slots = build_slots(graph, &cx.art.syms);
-        let walker = TreeWalk::new(slots, &cx.art.syms, builtins);
+        let rir_modules = std::mem::take(&mut cx.art.rir_modules);
+        let walker =
+            TreeWalk::new(slots, &cx.art.syms, builtins, rir_modules);
         match walker.run_entry(ModuleId(0), /*is_entry=*/ true) {
             Ok(_) => StageResult::proceed(),
             Err(e) => {
@@ -267,6 +331,12 @@ pub fn run_pipeline(cx: &mut PipelineCx) -> i32 {
         stages.extend(static_stages);
     }
     if !cx.cfg.check_only {
+        // Optimize after the (skippable) static/signing stages and before
+        // execution, so it runs on both the full and Signed Fast-Run paths.
+        stages.push(&OptimizeStage);
+        // Lower to resolved IR — Phase 2. Runs after optimization so the
+        // lowering sees the folded AST. `RSL_NO_RIR=1` short-circuits.
+        stages.push(&LoweringStage);
         stages.push(&ExecutionStage);
     }
 

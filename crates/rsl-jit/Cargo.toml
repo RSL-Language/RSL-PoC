@@ -12,3 +12,10 @@ rsl-ir.workspace = true
 rsl_abi.workspace = true
 thiserror.workspace = true
 indexmap = "2"
+# Cranelift JIT — Phase 6. Cranelift's pre-1.0 minor releases move in
+# lockstep; pin the four crates together.
+cranelift-codegen = "0.116"
+cranelift-frontend = "0.116"
+cranelift-jit = "0.116"
+cranelift-module = "0.116"
+cranelift-native = "0.116"

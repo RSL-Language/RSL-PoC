@@ -9,8 +9,7 @@
 use rsl_abi::{SAdt, SAdtField, SAdtShape, SValue, SVec};
 use rsl_syntax::{SymbolId, Symbols};
 
-use crate::treewalk::value::{EnumPayload, Value};
-use std::collections::HashMap;
+use crate::treewalk::value::{vstr, EnumPayload, Value};
 
 /// Receiver kind for a dylib method — mirrors `rsl_abi::self_kind`.
 pub mod self_kind {
@@ -66,14 +65,13 @@ pub fn value_to_svalue(v: &Value, syms: &Symbols) -> Result<SValue, FfiError> {
         Value::Float(x) => SValue::Float(*x),
         Value::Bool(b) => SValue::Bool(*b),
         Value::Char(c) => SValue::Char(*c as u32),
-        Value::Str(s) => SValue::str(s.clone()),
+        Value::Str(s) => SValue::str(s.to_string()),
         Value::Struct { type_name, fields } => {
-            // HashMap order is non-deterministic — sort by field name so
-            // the wire form is stable.
-            let mut entries: Vec<(&SymbolId, &Value)> = fields.iter().collect();
-            entries.sort_by_key(|(k, _)| syms.resolve(**k));
-            let mut out = Vec::with_capacity(entries.len());
-            for (k, val) in entries {
+            // Declaration-order fields — the runtime stores them in the
+            // order they were declared, so the wire form is stable as-is
+            // without a name-based sort.
+            let mut out = Vec::with_capacity(fields.len());
+            for (k, val) in fields.iter() {
                 out.push((syms.resolve(*k).to_string(), value_to_svalue(val, syms)?));
             }
             SValue::adt(SAdt::new(syms.resolve(*type_name), "", SAdtShape::Record, out))
@@ -106,10 +104,8 @@ pub fn value_to_svalue(v: &Value, syms: &Symbols) -> Result<SValue, FfiError> {
                     SValue::adt(SAdt::new(ty, var, SAdtShape::EnumTuple, out))
                 }
                 EnumPayload::Struct(fields) => {
-                    let mut entries: Vec<(&SymbolId, &Value)> = fields.iter().collect();
-                    entries.sort_by_key(|(k, _)| syms.resolve(**k));
-                    let mut out = Vec::with_capacity(entries.len());
-                    for (k, val) in entries {
+                    let mut out = Vec::with_capacity(fields.len());
+                    for (k, val) in fields.iter() {
                         out.push((
                             syms.resolve(*k).to_string(),
                             value_to_svalue(val, syms)?,
@@ -136,7 +132,7 @@ pub fn value_to_svalue(v: &Value, syms: &Symbols) -> Result<SValue, FfiError> {
         }
         Value::Map(m) => {
             let mut out = Vec::with_capacity(m.len());
-            for (k, val) in m {
+            for (k, val) in m.iter() {
                 out.push((
                     value_to_svalue(&k.key, syms)?,
                     value_to_svalue(val, syms)?,
@@ -201,7 +197,7 @@ pub fn svalue_to_value(sv: SValue, syms: &Symbols) -> Result<Value, FfiError> {
         SValue::Float(x) => Value::Float(x),
         SValue::Bool(b) => Value::Bool(b),
         SValue::Char(c) => Value::Char(char::from_u32(c).unwrap_or('\u{fffd}')),
-        SValue::Str(s) => Value::Str(s.as_str().to_string()),
+        SValue::Str(s) => vstr(s.as_str()),
         SValue::List(items) => {
             let mut out = Vec::with_capacity(items.len());
             for it in items.take_all() {
@@ -224,7 +220,7 @@ pub fn svalue_to_value(sv: SValue, syms: &Symbols) -> Result<Value, FfiError> {
                     v,
                 );
             }
-            Value::Map(m)
+            Value::Map(Box::new(m))
         }
         SValue::Adt(boxed) => {
             // Move the SAdt out of the box.
@@ -242,13 +238,17 @@ pub fn svalue_to_value(sv: SValue, syms: &Symbols) -> Result<Value, FfiError> {
             let field_vec = fields.take_all();
             match shape {
                 SAdtShape::Record => {
-                    let mut map = HashMap::new();
+                    // SValue carries fields in producer order (declaration
+                    // order, per derive macro) — preserve that on the way
+                    // back so `RExprKind::Field.offset` stays valid.
+                    let mut map: Vec<(SymbolId, Value)> =
+                        Vec::with_capacity(field_vec.len());
                     for f in field_vec {
                         let SAdtField { name, value } = f;
                         let k = intern_existing(name.as_str(), syms)?;
-                        map.insert(k, svalue_to_value(value, syms)?);
+                        map.push((k, svalue_to_value(value, syms)?));
                     }
-                    Value::Struct { type_name: ty, fields: map }
+                    Value::Struct { type_name: ty, fields: Box::new(map) }
                 }
                 SAdtShape::Tuple => {
                     let mut items = Vec::with_capacity(field_vec.len());
@@ -275,16 +275,17 @@ pub fn svalue_to_value(sv: SValue, syms: &Symbols) -> Result<Value, FfiError> {
                     }
                 }
                 SAdtShape::EnumStruct => {
-                    let mut map = HashMap::new();
+                    let mut map: Vec<(SymbolId, Value)> =
+                        Vec::with_capacity(field_vec.len());
                     for f in field_vec {
                         let SAdtField { name, value } = f;
                         let k = intern_existing(name.as_str(), syms)?;
-                        map.insert(k, svalue_to_value(value, syms)?);
+                        map.push((k, svalue_to_value(value, syms)?));
                     }
                     Value::EnumVariant {
                         enum_name: ty,
                         variant: intern_existing(variant.as_str(), syms)?,
-                        payload: EnumPayload::Struct(map),
+                        payload: EnumPayload::Struct(Box::new(map)),
                     }
                 }
             }

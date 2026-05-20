@@ -20,9 +20,74 @@ use rsl_syntax::{ModuleId, SymbolId};
 /// panics would indicate a borrow-check bug, never legal user code.
 pub type ValueCell = Rc<RefCell<Value>>;
 
-/// Allocate a fresh cell wrapping `v`.
+thread_local! {
+    /// Free list of uniquely-owned `ValueCell`s, refilled at scope exit.
+    /// Reusing a cell turns a `let` / parameter binding into a `RefCell`
+    /// overwrite instead of an `Rc` heap allocation — the bulk of the
+    /// per-call allocation traffic in recursion-heavy code.
+    static CELL_POOL: RefCell<Vec<ValueCell>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Allocate a cell wrapping `v` — reuses a recycled cell when the
+/// thread-local free list is non-empty, else heap-allocates.
 pub fn cell(v: Value) -> ValueCell {
-    Rc::new(RefCell::new(v))
+    CELL_POOL.with(|p| match p.borrow_mut().pop() {
+        Some(c) => {
+            *c.borrow_mut() = v;
+            c
+        }
+        None => Rc::new(RefCell::new(v)),
+    })
+}
+
+/// Offer a cell back to the free list. Only a *uniquely owned* cell
+/// (`strong_count == 1`) is kept: one still aliased by a `Value::Ref` or
+/// a closure capture is left untouched, so recycling can never disturb
+/// live state. Safe to call on any cell.
+pub fn recycle_cell(c: ValueCell) {
+    if Rc::strong_count(&c) == 1 {
+        // Drop the old contents now; the pooled cell holds only `Unit`.
+        *c.borrow_mut() = Value::Unit;
+        CELL_POOL.with(|p| {
+            let mut pool = p.borrow_mut();
+            if pool.len() < 8192 {
+                pool.push(c);
+            }
+        });
+    }
+}
+
+thread_local! {
+    /// Free list of `Vec<Value>` buffers — reused by the bytecode VM for
+    /// its per-call `slots` and `stack`. fib's 400k VM frames each
+    /// allocate two `Vec`s without this pool; with it the frames reuse.
+    static VEC_POOL: RefCell<Vec<Vec<Value>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Pull a `Vec<Value>` out of the free list, or allocate one with at
+/// least `cap` capacity.
+pub fn vec_acquire(cap: usize) -> Vec<Value> {
+    VEC_POOL.with(|p| match p.borrow_mut().pop() {
+        Some(mut v) => {
+            v.clear();
+            if v.capacity() < cap {
+                v.reserve(cap - v.capacity());
+            }
+            v
+        }
+        None => Vec::with_capacity(cap),
+    })
+}
+
+/// Return a `Vec<Value>` to the free list, dropping any leftover values.
+pub fn vec_recycle(mut v: Vec<Value>) {
+    v.clear();
+    VEC_POOL.with(|p| {
+        let mut pool = p.borrow_mut();
+        if pool.len() < 1024 {
+            pool.push(v);
+        }
+    });
 }
 
 /// Read the cell's current value (cloned).
@@ -33,6 +98,13 @@ pub fn cell_read(c: &ValueCell) -> Value {
 /// Write a new value to the cell.
 pub fn cell_write(c: &ValueCell, v: Value) {
     *c.borrow_mut() = v;
+}
+
+/// Build a `Value::Str` from anything string-like. Accepts `String`,
+/// `&str`, `Box<str>`, or an existing `Rc<str>` (the last is a refcount
+/// bump — no copy).
+pub fn vstr(s: impl Into<Rc<str>>) -> Value {
+    Value::Str(s.into())
 }
 
 /// A `HashMap` key paired with its precomputed hash code. The code is
@@ -87,7 +159,7 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
             tn == tn2
                 && fa.len() == fb.len()
                 && fa.iter().all(|(k, v)| {
-                    fb.get(k).map(|w| values_equal(v, w)).unwrap_or(false)
+                    field_get(fb, *k).map(|w| values_equal(v, w)).unwrap_or(false)
                 })
         }
         (
@@ -122,7 +194,7 @@ fn payloads_equal(a: &EnumPayload, b: &EnumPayload) -> bool {
         (EnumPayload::Struct(x), EnumPayload::Struct(y)) => {
             x.len() == y.len()
                 && x.iter().all(|(k, v)| {
-                    y.get(k).map(|w| values_equal(v, w)).unwrap_or(false)
+                    field_get(y, *k).map(|w| values_equal(v, w)).unwrap_or(false)
                 })
         }
         _ => false,
@@ -149,13 +221,19 @@ pub enum Value {
     Float(f64),
     Bool(bool),
     Char(char),
-    /// Owned, heap-allocated string. **No refcount** — borrow check is
-    /// the authority on aliasing. Move semantics apply: passing or
-    /// rebinding consumes the source.
-    Str(String),
+    /// Heap string, shared by `Rc` so cloning a string `Value` — and
+    /// re-evaluating a string literal — is a refcount bump rather than a
+    /// fresh allocation. Borrow check remains the authority on aliasing;
+    /// the runtime never mutates a `str` through the `Rc`, so the sharing
+    /// is unobservable.
+    Str(Rc<str>),
     Struct {
         type_name: SymbolId,
-        fields: HashMap<SymbolId, Value>,
+        /// Declaration-order `(name, value)` pairs. Field access by
+        /// static offset (`RExprKind::Field.offset`) is a direct index;
+        /// the dynamic-fallback path scans by name (typical N < 8). Boxed
+        /// to keep the outer `Value` compact regardless of field count.
+        fields: Box<Vec<(SymbolId, Value)>>,
     },
     /// Tuple-struct values (positional fields, indexed `.0`/`.1`/…).
     TupleStruct {
@@ -206,7 +284,10 @@ pub enum Value {
     List(Vec<Value>),
     /// Dynamic key/value map — the runtime form of `HashMap<K, V>`. Keys
     /// carry a precomputed hash code; iteration follows insertion order.
-    Map(IndexMap<HashedKey, Value>),
+    /// Boxed: an `IndexMap` is ~72 bytes, so storing it inline would make
+    /// every `Value` (moved on every `eval_expr`) that wide — the box
+    /// keeps the enum compact.
+    Map(Box<IndexMap<HashedKey, Value>>),
     /// Anonymous tuple — `(a, b, …)`. Positional, indexed `.0`/`.1`/…
     Tuple(Vec<Value>),
     /// Iterator cursor. Holds the not-yet-yielded items in *reverse* order
@@ -232,6 +313,18 @@ pub struct ClosureValue {
     pub captured: HashMap<SymbolId, ValueCell>,
     /// `move` annotation: captures are consumed from their source scope.
     pub takes_ownership: bool,
+    /// Phase 2 RIR body. When `Some`, the closure runs through
+    /// `eval_rexpr` on a flat frame instead of `eval_expr` on the AST;
+    /// `r_captures` is indexed by `CaptureIdx`. The AST `body`/`captured`
+    /// fields are placeholders in that path.
+    pub r_body: Option<Rc<rsl_ir::resolved::RExpr>>,
+    /// Flat frame size for the RIR body (params + locals).
+    pub r_frame_size: u32,
+    /// Capture cells, one per `CaptureSource` recorded at lowering time.
+    pub r_captures: Vec<ValueCell>,
+    /// Arity for the RIR path (the AST `params` vec is not populated for
+    /// RIR closures so `params.len()` would lie).
+    pub r_param_count: u32,
 }
 
 /// Enum-variant runtime payload.
@@ -241,8 +334,45 @@ pub enum EnumPayload {
     Unit,
     /// Tuple variant: `E::B(1, "x")`.
     Tuple(Vec<Value>),
-    /// Struct variant: `E::C { x: 1 }`.
-    Struct(HashMap<SymbolId, Value>),
+    /// Struct variant: `E::C { x: 1 }`. Boxed, as for `Value::Struct`.
+    Struct(Box<Vec<(SymbolId, Value)>>),
+}
+
+/// Linear-scan field lookup keyed by symbol — matches the dynamic
+/// `HashMap` semantics callers expected, but operates on the dense
+/// declaration-order vector. Typical structs carry < 8 fields, so the
+/// scan beats a hash on both wall-clock and locality. Static-offset
+/// accesses bypass this entirely (`fields[offset].1`).
+#[inline]
+pub fn field_get<'a>(
+    fields: &'a [(SymbolId, Value)],
+    name: SymbolId,
+) -> Option<&'a Value> {
+    fields.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
+}
+
+#[inline]
+pub fn field_get_mut<'a>(
+    fields: &'a mut [(SymbolId, Value)],
+    name: SymbolId,
+) -> Option<&'a mut Value> {
+    fields.iter_mut().find(|(n, _)| *n == name).map(|(_, v)| v)
+}
+
+/// Insert-or-replace by name — mirrors the previous `HashMap::insert`
+/// return semantics (the old value is discarded). Used by builders that
+/// don't have a declaration-order layout yet (mostly FFI conversions).
+#[inline]
+pub fn field_upsert(
+    fields: &mut Vec<(SymbolId, Value)>,
+    name: SymbolId,
+    value: Value,
+) {
+    if let Some(slot) = field_get_mut(fields, name) {
+        *slot = value;
+    } else {
+        fields.push((name, value));
+    }
 }
 
 impl Value {
@@ -283,6 +413,20 @@ impl Value {
     }
 }
 
+/// Read the leaf of `(cell, projections)` with one clone in the empty
+/// case. Equivalent to `resolve_projections(&cell_read(cell), projections)`
+/// but avoids the extra `Value::clone` `resolve_projections` would do on
+/// the root before walking. Hot path for receiver materialization in the
+/// RIR walker (`v.push(...)` and friends).
+#[inline]
+pub fn read_place(cell: &ValueCell, projections: &[Projection]) -> Value {
+    if projections.is_empty() {
+        cell_read(cell)
+    } else {
+        resolve_projections(&cell_read(cell), projections)
+    }
+}
+
 /// Walk projections on a value, returning a cloned leaf.
 pub fn resolve_projections(root: &Value, projections: &[Projection]) -> Value {
     let mut current = root.clone();
@@ -290,8 +434,7 @@ pub fn resolve_projections(root: &Value, projections: &[Projection]) -> Value {
         match p {
             Projection::Field(name) => {
                 current = match &current {
-                    Value::Struct { fields, .. } => fields
-                        .get(name)
+                    Value::Struct { fields, .. } => field_get(fields, *name)
                         .cloned()
                         .unwrap_or(Value::Unit),
                     Value::TupleStruct { fields, .. } => {
@@ -308,7 +451,7 @@ pub fn resolve_projections(root: &Value, projections: &[Projection]) -> Value {
                     Value::EnumVariant {
                         payload: EnumPayload::Struct(fs),
                         ..
-                    } => fs.get(name).cloned().unwrap_or(Value::Unit),
+                    } => field_get(fs, *name).cloned().unwrap_or(Value::Unit),
                     Value::Ref { cell, projections: inner, .. } => {
                         let mut chain: Vec<Projection> = inner.clone();
                         chain.push(Projection::Field(*name));
@@ -368,8 +511,8 @@ fn write_in_value(current: &mut Value, projections: &[Projection], new_value: Va
     match (first, current) {
         (Projection::Field(name), Value::Struct { fields, .. }) => {
             if rest.is_empty() {
-                fields.insert(*name, new_value);
-            } else if let Some(sub) = fields.get_mut(name) {
+                field_upsert(fields, *name, new_value);
+            } else if let Some(sub) = field_get_mut(fields, *name) {
                 write_in_value(sub, rest, new_value);
             }
         }
@@ -378,8 +521,8 @@ fn write_in_value(current: &mut Value, projections: &[Projection], new_value: Va
             ..
         }) => {
             if rest.is_empty() {
-                fs.insert(*name, new_value);
-            } else if let Some(sub) = fs.get_mut(name) {
+                field_upsert(fs, *name, new_value);
+            } else if let Some(sub) = field_get_mut(fs, *name) {
                 write_in_value(sub, rest, new_value);
             }
         }
@@ -485,5 +628,22 @@ impl fmt::Display for Value {
             Value::Iter(items) => write!(f, "<iterator, {} remaining>", items.len()),
             Value::Moved => f.write_str("<moved>"),
         }
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::Value;
+
+    /// Pins the in-memory size of the runtime value. The tree-walker and
+    /// the bytecode VM both move `Value` by value constantly, so its width
+    /// is a hot constant. Phase 7 boxed the wide variants (`Map`,
+    /// `Struct.fields`, `EnumPayload::Struct`), bringing it from 72 down to
+    /// 40 bytes. Update deliberately, never by reflex.
+    #[test]
+    fn value_size_is_pinned() {
+        let sz = std::mem::size_of::<Value>();
+        eprintln!("size_of::<Value>() = {sz}");
+        assert!(sz <= 40, "Value grew to {sz} bytes");
     }
 }
