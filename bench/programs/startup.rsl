@@ -1,0 +1,5 @@
+// Minimal program: wall time is dominated by module load, stdlib
+// synthesis/parse, and type+borrow check — i.e. startup cost.
+fn main() {
+    print(0);
+}

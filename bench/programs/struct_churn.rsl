@@ -1,0 +1,13 @@
+// Struct allocation + field access churn.
+struct Point { x: Int, y: Int }
+
+fn main() {
+    let mut acc = 0;
+    let mut i = 0;
+    while i < 300000 {
+        let p = Point { x: i, y: i + 1 };
+        acc = acc + p.x + p.y;
+        i = i + 1;
+    }
+    print(acc);
+}

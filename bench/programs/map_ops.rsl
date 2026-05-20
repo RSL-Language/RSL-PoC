@@ -1,0 +1,16 @@
+// Loop + container: map insert then keyed read.
+fn main() {
+    let mut m: HashMap<Int, Int> = {};
+    let mut i = 0;
+    while i < 2000 {
+        m.insert(i, i + i);
+        i = i + 1;
+    }
+    let mut sum = 0;
+    let mut k = 0;
+    while k < 2000 {
+        sum = sum + m[k];
+        k = k + 1;
+    }
+    print(sum);
+}

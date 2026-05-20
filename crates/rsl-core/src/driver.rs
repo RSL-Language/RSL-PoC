@@ -65,6 +65,9 @@ pub fn run_single_file(path: PathBuf, opts: RunOptions) -> Result<i32> {
     if PipelineMetrics::enabled() {
         metrics.report();
     }
+    if PipelineMetrics::json_enabled() {
+        metrics.report_json();
+    }
     Ok(code)
 }
 

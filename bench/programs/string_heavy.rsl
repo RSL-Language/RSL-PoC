@@ -1,0 +1,12 @@
+// String allocation churn: a fresh owned string every iteration.
+fn main() {
+    let base = "hello world this is a benchmark";
+    let mut count = 0;
+    let mut i = 0;
+    while i < 100000 {
+        let upper = base.to_upper();
+        count = count + upper.len();
+        i = i + 1;
+    }
+    print(count);
+}

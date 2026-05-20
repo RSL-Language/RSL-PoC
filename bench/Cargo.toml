@@ -1,0 +1,29 @@
+[package]
+name = "rsl-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RSL runtime optimization benchmark harness (Phase 0 baseline)"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+rsl-core.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bin]]
+name = "rsl-bench-rss"
+path = "src/bin/rss.rs"
+
+[[bin]]
+name = "rsl-bench-allocs"
+path = "src/bin/allocs.rs"
+
+[[bench]]
+name = "run"
+harness = false
