@@ -26,6 +26,7 @@ members = [
     "std/cmp",
     "std/io",
     "std/fs",
+    "std/math",
     "bins/rslc",
     "bins/rsl",
     "bench",

@@ -502,8 +502,9 @@ fn current_target_triple() -> &'static str {
 /// The standard-library prelude cdylibs, in load order. Each is searched
 /// for as `libstd_<name>.{ext}`; any that isn't found is skipped (so a
 /// partial stdlib install still works for the modules that are present).
-const STDLIB_MODULES: &[&str] =
-    &["prelude", "option", "result", "ops", "iter", "fmt", "hash", "cmp"];
+const STDLIB_MODULES: &[&str] = &[
+    "prelude", "option", "result", "ops", "iter", "fmt", "hash", "cmp", "math",
+];
 
 /// Load every `libstd_*.{ext}` prelude cdylib. Returns the `ModuleId`s
 /// loaded (possibly empty if no stdlib is on the search path).

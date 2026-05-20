@@ -1,0 +1,21 @@
+[package]
+name = "std-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rsl std.math: f64 math functions, arbitrary-precision BigInt and BigDecimal"
+
+[lib]
+name = "std_math"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rsl_abi.workspace = true
+rsl_abi_derive.workspace = true
+# Arbitrary-precision integers — pure Rust, no GMP / system deps.
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+# Arbitrary-precision decimals, built on top of num-bigint. Provides
+# round-tripped string formatting compatible with the walker's `Display`.
+bigdecimal = "0.4"
