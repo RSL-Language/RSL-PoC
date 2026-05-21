@@ -18,11 +18,12 @@ use rsl_crypto::{sign_and_rewrite, AstHash};
 
 use crate::diag_render::render;
 use crate::driver::{
-    build_import_info, build_slots, default_target_triple, gather_imports,
-    gather_stdlib, validate_exports,
+    build_import_info, default_target_triple, gather_imports, gather_stdlib,
+    validate_exports,
 };
 use crate::metrics::PipelineMetrics;
 use crate::module_loader::{load_graph, FsSourceProvider, ModuleGraph};
+use crate::runtime_slots::build_slots;
 use crate::session::{Artifacts, SessionConfig};
 
 /// Tiered process exit codes (Phase 4): the caller can distinguish a

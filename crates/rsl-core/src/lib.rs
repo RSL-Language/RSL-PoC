@@ -1,9 +1,10 @@
 //! rsl-core: umbrella crate. Re-exports the pipeline and offers high-level
 //! `run_single_file` / `build_module` façade functions.
 //!
-//! `unsafe` is gated to the dylib FFI bootstrap in `driver::build_slots`,
-//! where we transmute `libloading::Symbol` into a raw fn pointer. All
-//! other code in this crate is safe.
+//! `unsafe` is gated to the dylib FFI bootstrap in
+//! `runtime_slots::extract_dylib_ffi`, where we transmute
+//! `libloading::Symbol` into a raw fn pointer. All other code in this crate
+//! is safe.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -12,6 +13,7 @@ pub mod driver;
 pub mod metrics;
 pub mod module_loader;
 pub mod pipeline;
+pub mod runtime_slots;
 pub mod session;
 pub mod source_loc;
 pub mod sourcemap;
