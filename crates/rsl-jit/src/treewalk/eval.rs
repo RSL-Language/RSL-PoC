@@ -178,6 +178,16 @@ pub struct TreeWalk<'a> {
     jit: crate::jit::JitState,
 }
 
+/// A method resolved against a receiver type tag: either a dylib FFI entry
+/// or a Rust-side `FnDef` (a user `impl` method or a trait default body —
+/// both invoked the same way through `call_fn`). Produced by
+/// [`TreeWalk::resolve_method`] and consumed by the AST and RIR method-
+/// dispatch paths, so the resolution order lives in exactly one place.
+enum ResolvedMethod<'f> {
+    Dylib(super::ffi::DylibFnEntry),
+    Fn(&'f FnDef),
+}
+
 impl<'a> TreeWalk<'a> {
     pub fn new(
         modules: Vec<ModuleSlot<'a>>,
@@ -846,30 +856,10 @@ impl<'a> TreeWalk<'a> {
                 }
                 let l = self.eval_rexpr(lhs, frame, captures, home)?;
                 let r = self.eval_rexpr(rhs, frame, captures, home)?;
-                // Operator overloading: a user-defined method on the
-                // LHS's type takes precedence over the built-in
-                // field-wise / scalar fallback (mirrors the AST path).
-                if let Some(method_name) = binop_method_name(*op) {
-                    if let Some(tag) = value_type_tag(&l) {
-                        if let Some(sym) = self.syms.lookup(method_name) {
-                            if let Some(f) = self.modules[home.0 as usize]
-                                .method_table
-                                .get(&(tag, sym))
-                                .copied()
-                            {
-                                let module_env = self.state.borrow()
-                                    [home.0 as usize]
-                                    .module_env
-                                    .clone();
-                                return self.call_fn(
-                                    f,
-                                    home,
-                                    vec![(None, l), (None, r)],
-                                    Some(module_env),
-                                );
-                            }
-                        }
-                    }
+                // Operator overloading: a user-defined method on the LHS's
+                // type takes precedence over the built-in fallback.
+                if let Some(v) = self.dispatch_binop_method(*op, &l, &r, home)? {
+                    return Ok(v);
                 }
                 eval_binop(*op, l, r)
             }
@@ -1913,6 +1903,75 @@ impl<'a> TreeWalk<'a> {
     /// table contained the `(tag, method)` pair so the caller can fall
     /// through to autoderef. `argv` is borrowed; the helper clones it
     /// into the callee only on a hit, so misses pay nothing extra.
+    /// Resolve `method` against receiver type `tag` in module `home`, in the
+    /// canonical order: dylib FFI method → user `impl` method → trait default
+    /// body. The single source of truth for method resolution, shared by the
+    /// AST and RIR dispatch paths. Pure lookup — no allocation; the receiver
+    /// is cloned only by the caller at invocation time.
+    fn resolve_method(
+        &self,
+        tag: SymbolId,
+        method: SymbolId,
+        home: ModuleId,
+    ) -> Option<ResolvedMethod<'a>> {
+        let slot = &self.modules[home.0 as usize];
+        if let Some(entry) = slot.dylib_methods.get(&(tag, method)).copied() {
+            return Some(ResolvedMethod::Dylib(entry));
+        }
+        if let Some(f) = slot.method_table.get(&(tag, method)).copied() {
+            return Some(ResolvedMethod::Fn(f));
+        }
+        if let Some(traits) = slot.impl_traits.get(&tag) {
+            for trait_name in traits {
+                if let Some(f) =
+                    slot.trait_default_table.get(&(*trait_name, method)).copied()
+                {
+                    return Some(ResolvedMethod::Fn(f));
+                }
+            }
+        }
+        None
+    }
+
+    /// Operator overloading: dispatch `l <op> r` to a user-defined method on
+    /// `l`'s type (e.g. `add` for `+`) when one exists, returning its result.
+    /// Returns `Ok(None)` when there is no such method, so the caller falls
+    /// back to the built-in [`eval_binop`]. Only `method_table` is consulted
+    /// — operators never dispatch through dylib or trait-default tables.
+    fn dispatch_binop_method(
+        &self,
+        op: BinOp,
+        l: &Value,
+        r: &Value,
+        home: ModuleId,
+    ) -> Result<Option<Value>, TreeWalkError> {
+        let Some(method_name) = binop_method_name(op) else {
+            return Ok(None);
+        };
+        let Some(tag) = value_type_tag(l) else {
+            return Ok(None);
+        };
+        let Some(sym) = self.syms.lookup(method_name) else {
+            return Ok(None);
+        };
+        let Some(f) = self.modules[home.0 as usize]
+            .method_table
+            .get(&(tag, sym))
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let module_env =
+            self.state.borrow()[home.0 as usize].module_env.clone();
+        self.call_fn(
+            f,
+            home,
+            vec![(None, l.clone()), (None, r.clone())],
+            Some(module_env),
+        )
+        .map(Some)
+    }
+
     fn try_dispatch_with_tag(
         &self,
         tag: SymbolId,
@@ -1925,97 +1984,67 @@ impl<'a> TreeWalk<'a> {
         argv: &[Value],
         home: ModuleId,
     ) -> Result<Option<Value>, TreeWalkError> {
-        // Dylib FFI method first — `recv_kind::MUT` needs a writable
-        // place, others can be invoked from the cloned probe.
-        if let Some(entry) = self.modules[home.0 as usize]
-            .dylib_methods
-            .get(&(tag, method))
-            .copied()
-        {
-            use super::ffi::self_kind as sk;
-            if entry.recv_kind == sk::MUT {
-                let Some((cell, projs)) = place.clone() else {
-                    return Err(TreeWalkError::Type(format!(
-                        "`&mut self` method `{}` requires a place receiver",
-                        self.syms.resolve(method)
-                    )));
-                };
-                let recv_val =
-                    crate::treewalk::value::read_place(&cell, &projs);
-                let (new_self, result) = crate::treewalk::ffi::invoke_method(
-                    entry,
-                    recv_val,
-                    argv.to_vec(),
-                    self.syms,
-                )
-                .map_err(|e| TreeWalkError::Type(format!("dylib method: {}", e)))?;
-                if let Some(ns) = new_self {
-                    crate::treewalk::value::write_through_projections(
-                        &cell, &projs, ns,
-                    );
-                }
-                return Ok(Some(result));
-            } else {
-                let (_, result) = crate::treewalk::ffi::invoke_method(
-                    entry,
-                    probe.clone(),
-                    argv.to_vec(),
-                    self.syms,
-                )
-                .map_err(|e| TreeWalkError::Type(format!("dylib method: {}", e)))?;
-                return Ok(Some(result));
-            }
-        }
-        // User-defined method on the ADT.
-        if let Some(f) = self.modules[home.0 as usize]
-            .method_table
-            .get(&(tag, method))
-            .copied()
-        {
-            let self_receiver =
-                self.method_self_arg_for_place(f, place.clone(), probe)?;
-            let mut full_args: Vec<(Option<SymbolId>, Value)> =
-                Vec::with_capacity(argv.len() + 1);
-            if let Some(s) = self_receiver {
-                full_args.push((None, s));
-            }
-            for a in argv {
-                full_args.push((None, a.clone()));
-            }
-            let module_env = self.state.borrow()[home.0 as usize]
-                .module_env
-                .clone();
-            return self.call_fn(f, home, full_args, Some(module_env)).map(Some);
-        }
-        // Trait default body fallback.
-        let slot = &self.modules[home.0 as usize];
-        if let Some(traits) = slot.impl_traits.get(&tag) {
-            for trait_name in traits {
-                if let Some(f) = slot
-                    .trait_default_table
-                    .get(&(*trait_name, method))
-                    .copied()
-                {
-                    let self_receiver = self
-                        .method_self_arg_for_place(f, place.clone(), probe)?;
-                    let mut full_args: Vec<(Option<SymbolId>, Value)> =
-                        Vec::with_capacity(argv.len() + 1);
-                    if let Some(s) = self_receiver {
-                        full_args.push((None, s));
+        match self.resolve_method(tag, method, home) {
+            // Dylib FFI method — `recv_kind::MUT` needs a writable place to
+            // store the advanced receiver; others invoke from the cloned probe.
+            Some(ResolvedMethod::Dylib(entry)) => {
+                use super::ffi::self_kind as sk;
+                if entry.recv_kind == sk::MUT {
+                    let Some((cell, projs)) = place.clone() else {
+                        return Err(TreeWalkError::Type(format!(
+                            "`&mut self` method `{}` requires a place receiver",
+                            self.syms.resolve(method)
+                        )));
+                    };
+                    let recv_val =
+                        crate::treewalk::value::read_place(&cell, &projs);
+                    let (new_self, result) = crate::treewalk::ffi::invoke_method(
+                        entry,
+                        recv_val,
+                        argv.to_vec(),
+                        self.syms,
+                    )
+                    .map_err(|e| {
+                        TreeWalkError::Type(format!("dylib method: {}", e))
+                    })?;
+                    if let Some(ns) = new_self {
+                        crate::treewalk::value::write_through_projections(
+                            &cell, &projs, ns,
+                        );
                     }
-                    for a in argv {
-                        full_args.push((None, a.clone()));
-                    }
-                    let module_env = self.state.borrow()[home.0 as usize]
-                        .module_env
-                        .clone();
-                    return self
-                        .call_fn(f, home, full_args, Some(module_env))
-                        .map(Some);
+                    Ok(Some(result))
+                } else {
+                    let (_, result) = crate::treewalk::ffi::invoke_method(
+                        entry,
+                        probe.clone(),
+                        argv.to_vec(),
+                        self.syms,
+                    )
+                    .map_err(|e| {
+                        TreeWalkError::Type(format!("dylib method: {}", e))
+                    })?;
+                    Ok(Some(result))
                 }
             }
+            // User `impl` method or trait default body — both build the self
+            // receiver from the place and route through `call_fn`.
+            Some(ResolvedMethod::Fn(f)) => {
+                let self_receiver =
+                    self.method_self_arg_for_place(f, place.clone(), probe)?;
+                let mut full_args: Vec<(Option<SymbolId>, Value)> =
+                    Vec::with_capacity(argv.len() + 1);
+                if let Some(s) = self_receiver {
+                    full_args.push((None, s));
+                }
+                for a in argv {
+                    full_args.push((None, a.clone()));
+                }
+                let module_env =
+                    self.state.borrow()[home.0 as usize].module_env.clone();
+                self.call_fn(f, home, full_args, Some(module_env)).map(Some)
+            }
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     /// RIR-aware mirror of `eval_method_call`'s step 5+: receiver value
@@ -2695,38 +2724,9 @@ impl<'a> TreeWalk<'a> {
         // Try the operator-method dispatch first (so user-defined `add`
         // etc. on ADTs are honoured). Fall through to the built-in
         // primitive eval_binop on mismatch.
-        let new_value = if let Some(method_name) = binop_method_name(op) {
-            if let Some(tag) = value_type_tag(&current) {
-                let sym = self.syms.lookup(method_name);
-                if let Some(sym) = sym {
-                    if let Some(f) = self
-                        .modules[home.0 as usize]
-                        .method_table
-                        .get(&(tag, sym))
-                        .copied()
-                    {
-                        let module_env = self.state.borrow()[home.0 as usize]
-                            .module_env
-                            .clone();
-                        Some(self.call_fn(
-                            f,
-                            home,
-                            vec![(None, current.clone()), (None, rhs.clone())],
-                            Some(module_env),
-                        )?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let new_value = match new_value {
+        // Operator overloading first (user `add` etc. on ADTs), else the
+        // built-in primitive `eval_binop`.
+        let new_value = match self.dispatch_binop_method(op, &current, &rhs, home)? {
             Some(v) => v,
             None => eval_binop(op, current, rhs)?,
         };
@@ -2804,6 +2804,10 @@ impl<'a> TreeWalk<'a> {
     /// value and invoke it with no extra arguments. Used by the `?`
     /// runtime dispatch and the iterator-driven `for` desugar to call
     /// `branch` / `next` without rebuilding the full method-call AST.
+    /// Dispatch a no-argument method on `recv` (e.g. `Try::branch` on a std
+    /// `Option`). Equivalent to [`Self::invoke_method_with_args`] with no
+    /// extra positional arguments; kept as a named entry (with the unused
+    /// `Env`) for its several call sites.
     fn invoke_builtin_method(
         &self,
         recv: &Value,
@@ -2811,66 +2815,12 @@ impl<'a> TreeWalk<'a> {
         _env: &mut Env,
         home: ModuleId,
     ) -> Result<Value, TreeWalkError> {
-        let tag = value_type_tag(recv).ok_or_else(|| {
-            TreeWalkError::Type(format!(
-                "no method `{}` on value of type `{}`",
-                self.syms.resolve(method),
-                recv.type_name()
-            ))
-        })?;
-        // Dylib FFI method (e.g. `Try::branch` on a std `Option`)?
-        if let Some(entry) = self.modules[home.0 as usize]
-            .dylib_methods
-            .get(&(tag, method))
-            .copied()
-        {
-            let (_, result) = crate::treewalk::ffi::invoke_method(
-                entry,
-                recv.clone(),
-                Vec::new(),
-                self.syms,
-            )
-            .map_err(|e| TreeWalkError::Type(format!("dylib method: {}", e)))?;
-            return Ok(result);
-        }
-        // Direct impl lookup in the same module's method_table.
-        if let Some(f) = self.modules[home.0 as usize]
-            .method_table
-            .get(&(tag, method))
-            .copied()
-        {
-            let module_env =
-                self.state.borrow()[home.0 as usize].module_env.clone();
-            // Pass receiver by value (matching `fn branch(self)`).
-            let args: Vec<(Option<SymbolId>, Value)> = vec![(None, recv.clone())];
-            return self.call_fn(f, home, args, Some(module_env));
-        }
-        // Trait default body fallback.
-        let slot = &self.modules[home.0 as usize];
-        if let Some(traits) = slot.impl_traits.get(&tag) {
-            for trait_name in traits {
-                if let Some(f) = slot
-                    .trait_default_table
-                    .get(&(*trait_name, method))
-                    .copied()
-                {
-                    let module_env =
-                        self.state.borrow()[home.0 as usize].module_env.clone();
-                    let args: Vec<(Option<SymbolId>, Value)> =
-                        vec![(None, recv.clone())];
-                    return self.call_fn(f, home, args, Some(module_env));
-                }
-            }
-        }
-        Err(TreeWalkError::Type(format!(
-            "no method `{}` on `{}`",
-            self.syms.resolve(method),
-            recv.type_name()
-        )))
+        self.invoke_method_with_args(recv, method, Vec::new(), home)
     }
 
-    /// Like `invoke_builtin_method` but passes extra positional arguments.
-    /// Used to dispatch `Ord::cmp` (one argument) on user ADTs.
+    /// Dispatch `recv.method(extra_args)` by value through the shared
+    /// [`Self::resolve_method`] (dylib → user impl → trait default). Used for
+    /// builtin desugarings like `Ord::cmp` and `Try::branch` on user ADTs.
     fn invoke_method_with_args(
         &self,
         recv: &Value,
@@ -2885,45 +2835,33 @@ impl<'a> TreeWalk<'a> {
                 recv.type_name()
             ))
         })?;
-        if let Some(entry) = self.modules[home.0 as usize]
-            .dylib_methods
-            .get(&(tag, method))
-            .copied()
-        {
-            let (_, result) = crate::treewalk::ffi::invoke_method(
-                entry,
-                recv.clone(),
-                extra_args,
-                self.syms,
-            )
-            .map_err(|e| TreeWalkError::Type(format!("dylib method: {}", e)))?;
-            return Ok(result);
+        match self.resolve_method(tag, method, home) {
+            Some(ResolvedMethod::Dylib(entry)) => {
+                let (_, result) = crate::treewalk::ffi::invoke_method(
+                    entry,
+                    recv.clone(),
+                    extra_args,
+                    self.syms,
+                )
+                .map_err(|e| {
+                    TreeWalkError::Type(format!("dylib method: {}", e))
+                })?;
+                Ok(result)
+            }
+            Some(ResolvedMethod::Fn(f)) => {
+                let module_env =
+                    self.state.borrow()[home.0 as usize].module_env.clone();
+                let mut args: Vec<(Option<SymbolId>, Value)> =
+                    vec![(None, recv.clone())];
+                args.extend(extra_args.into_iter().map(|v| (None, v)));
+                self.call_fn(f, home, args, Some(module_env))
+            }
+            None => Err(TreeWalkError::Type(format!(
+                "no method `{}` on `{}`",
+                self.syms.resolve(method),
+                recv.type_name()
+            ))),
         }
-        let direct = self.modules[home.0 as usize]
-            .method_table
-            .get(&(tag, method))
-            .copied();
-        let fallback = direct.or_else(|| {
-            let slot = &self.modules[home.0 as usize];
-            slot.impl_traits.get(&tag).and_then(|traits| {
-                traits.iter().find_map(|tn| {
-                    slot.trait_default_table.get(&(*tn, method)).copied()
-                })
-            })
-        });
-        if let Some(f) = fallback {
-            let module_env =
-                self.state.borrow()[home.0 as usize].module_env.clone();
-            let mut args: Vec<(Option<SymbolId>, Value)> =
-                vec![(None, recv.clone())];
-            args.extend(extra_args.into_iter().map(|v| (None, v)));
-            return self.call_fn(f, home, args, Some(module_env));
-        }
-        Err(TreeWalkError::Type(format!(
-            "no method `{}` on `{}`",
-            self.syms.resolve(method),
-            recv.type_name()
-        )))
     }
 
     fn eval_method_call(
@@ -3397,29 +3335,10 @@ impl<'a> TreeWalk<'a> {
                 }
                 let l = self.eval_expr(lhs, env, home)?;
                 let r = self.eval_expr(rhs, env, home)?;
-                // Operator overloading: when LHS is a user ADT value with
-                // an `add`/`sub`/etc. method defined, dispatch through it.
-                if let Some(method_name) = binop_method_name(*op) {
-                    if let Some(tag) = value_type_tag(&l) {
-                        let sym = self.syms.lookup(method_name);
-                        if let Some(sym) = sym {
-                            if let Some(f) = self.modules[home.0 as usize]
-                                .method_table
-                                .get(&(tag, sym))
-                                .copied()
-                            {
-                                let module_env = self.state.borrow()[home.0 as usize]
-                                    .module_env
-                                    .clone();
-                                return self.call_fn(
-                                    f,
-                                    home,
-                                    vec![(None, l), (None, r)],
-                                    Some(module_env),
-                                );
-                            }
-                        }
-                    }
+                // Operator overloading: when LHS is a user ADT value with an
+                // `add`/`sub`/etc. method defined, dispatch through it.
+                if let Some(v) = self.dispatch_binop_method(*op, &l, &r, home)? {
+                    return Ok(v);
                 }
                 eval_binop(*op, l, r)
             }
