@@ -9,6 +9,7 @@ mod env;
 mod eval;
 pub mod ffi;
 mod format;
+pub mod marshal;
 mod vm;
 
 pub use value::Value;
