@@ -1,8 +1,11 @@
 //! Multi-module loader.
 //!
-//! Walks the import graph starting from the entry file:
-//!   1. Read + classify (verify signature; auto-sign user-project files) the
-//!      source. Tampered or unsigned-in-store files are rejected.
+//! Walks the import graph starting from the entry source:
+//!   1. Read source bytes through a `SourceProvider` (filesystem in prod,
+//!      in-memory in tests), then classify (verify signature; auto-sign
+//!      user-project files). Tampered or unsigned-in-store files are
+//!      rejected. The provider is the *only* seam for `.rsl` source text;
+//!      the signature/boot policy stays in the loader.
 //!   2. Parse to AST.
 //!   3. Scan the AST for `Item::Import` / `Item::FromImport`, resolve each
 //!      target to a `PathBuf`, assign or reuse a `ModuleId`, enqueue.
@@ -12,7 +15,7 @@
 //! land in P2.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use rsl_crypto::{classify, BootResult};
@@ -57,6 +60,116 @@ impl ResolvedTarget {
         match self {
             ResolvedTarget::Rsl(p) | ResolvedTarget::Dylib(p) => p,
         }
+    }
+}
+
+/// A unit of `.rsl` source text plus the identity metadata the loader needs
+/// to keep import resolution, diagnostics, and signature policy independent
+/// of where the bytes came from.
+pub struct SourceUnit {
+    /// Canonical identity key used for graph de-duplication and as the base
+    /// for relative-import resolution.
+    pub key: PathBuf,
+    /// Path shown in diagnostics / stored in the source map.
+    pub display_path: PathBuf,
+    /// Raw source, possibly still carrying an `#!rsl/` signature header.
+    pub raw: String,
+    /// Signature-policy bucket (Store / Project / Entry) for this source.
+    pub source_loc: SourceLoc,
+}
+
+/// Storage seam for `.rsl` source text. The provider decides where bytes
+/// come from and which trust bucket a source lives in; it does **not** make
+/// signature decisions (that policy stays in [`apply_boot_policy`]). Dylib
+/// loading and package-store discovery remain filesystem-backed — this seam
+/// covers `.rsl` source only.
+pub trait SourceProvider {
+    /// Read the source at `path` (already a canonical key, see
+    /// [`SourceProvider::canonicalize_source`]).
+    fn read_source(&self, path: &Path) -> Result<SourceUnit, LoadError>;
+    /// True if a `.rsl` source exists at `path`. Used by import resolution.
+    fn source_exists(&self, path: &Path) -> bool;
+    /// Map a possibly-relative path to its canonical identity key.
+    fn canonicalize_source(&self, path: &Path) -> PathBuf;
+}
+
+/// Production provider backed by the host filesystem.
+pub struct FsSourceProvider;
+
+impl SourceProvider for FsSourceProvider {
+    fn read_source(&self, path: &Path) -> Result<SourceUnit, LoadError> {
+        let key = self.canonicalize_source(path);
+        let raw = std::fs::read_to_string(&key)
+            .map_err(|e| LoadError::Io(key.clone(), e.to_string()))?;
+        Ok(SourceUnit {
+            display_path: key.clone(),
+            source_loc: classify_location(&key),
+            key,
+            raw,
+        })
+    }
+
+    fn source_exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn canonicalize_source(&self, path: &Path) -> PathBuf {
+        canonicalize_lenient(path)
+    }
+}
+
+/// In-memory provider for tests and future REPL / LSP entry points. Keys are
+/// lexically normalized (no filesystem access), so callers should seed it
+/// with absolute-looking paths that match how imports resolve.
+#[derive(Default)]
+pub struct MemSourceProvider {
+    sources: HashMap<PathBuf, (String, SourceLoc)>,
+}
+
+impl MemSourceProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a source bucketed as [`SourceLoc::Entry`] (auto-signed, no
+    /// store restrictions) — the common case for tests.
+    pub fn insert(&mut self, path: impl AsRef<Path>, raw: impl Into<String>) {
+        self.insert_with_loc(path, raw, SourceLoc::Entry);
+    }
+
+    /// Insert a source with an explicit trust bucket (e.g. to exercise the
+    /// store-unsigned rejection path with [`SourceLoc::Store`]).
+    pub fn insert_with_loc(
+        &mut self,
+        path: impl AsRef<Path>,
+        raw: impl Into<String>,
+        source_loc: SourceLoc,
+    ) {
+        self.sources
+            .insert(normalize_source_path(path.as_ref()), (raw.into(), source_loc));
+    }
+}
+
+impl SourceProvider for MemSourceProvider {
+    fn read_source(&self, path: &Path) -> Result<SourceUnit, LoadError> {
+        let key = self.canonicalize_source(path);
+        let Some((raw, source_loc)) = self.sources.get(&key) else {
+            return Err(LoadError::Io(key, "in-memory source not found".into()));
+        };
+        Ok(SourceUnit {
+            key: key.clone(),
+            display_path: key,
+            raw: raw.clone(),
+            source_loc: *source_loc,
+        })
+    }
+
+    fn source_exists(&self, path: &Path) -> bool {
+        self.sources.contains_key(&self.canonicalize_source(path))
+    }
+
+    fn canonicalize_source(&self, path: &Path) -> PathBuf {
+        normalize_source_path(path)
     }
 }
 
@@ -163,8 +276,9 @@ pub fn load_graph(
     syms: &mut Symbols,
     target_triple: &str,
     inject_prelude: bool,
+    source: &dyn SourceProvider,
 ) -> Result<ModuleGraph, LoadError> {
-    let entry = canonicalize_lenient(&entry);
+    let entry = source.canonicalize_source(&entry);
     let mut graph = ModuleGraph {
         modules: Vec::new(),
         by_path: HashMap::new(),
@@ -184,8 +298,9 @@ pub fn load_graph(
     while let Some((target, id)) = queue.pop() {
         let (file, ast, source_loc, needs_signing, path) = match target {
             ResolvedTarget::Rsl(path) => {
-                let (body, source_loc, needs_signing) = load_source(&path)?;
-                let file = sources.add(path.clone(), body.clone());
+                let unit = source.read_source(&path)?;
+                let (body, source_loc, needs_signing) = apply_boot_policy(&unit)?;
+                let file = sources.add(unit.display_path.clone(), body.clone());
                 let outcome = parse_module(&body, file, syms);
                 graph.diags.extend(outcome.diags);
                 (file, outcome.module, source_loc, needs_signing, path)
@@ -219,7 +334,7 @@ pub fn load_graph(
                         .alias
                         .or_else(|| imp.path.segments.last().copied())
                         .ok_or(LoadError::EmptyImportPath)?;
-                    let resolved = resolve_import(&path, &imp.path, syms)?;
+                    let resolved = resolve_import(&path, &imp.path, syms, source)?;
                     let target_path = resolved.path().to_path_buf();
                     let target_id = match graph.by_path.get(&target_path) {
                         Some(&existing) => existing,
@@ -237,7 +352,7 @@ pub fn load_graph(
                     });
                 }
                 Item::FromImport(fi) => {
-                    let resolved = resolve_import(&path, &fi.from, syms)?;
+                    let resolved = resolve_import(&path, &fi.from, syms, source)?;
                     let target_path = resolved.path().to_path_buf();
                     let target_id = match graph.by_path.get(&target_path) {
                         Some(&existing) => existing,
@@ -305,14 +420,15 @@ pub fn load_graph(
     Ok(graph)
 }
 
-/// Read a source file from disk and run M4's `classify` to decide whether
-/// it's trusted. See plan §9.5.
-fn load_source(path: &Path) -> Result<(String, SourceLoc, bool), LoadError> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| LoadError::Io(path.to_owned(), e.to_string()))?;
-    let loc = classify_location(path);
-
-    let boot = classify(&raw, |body| {
+/// Run M4's `classify` over an already-read [`SourceUnit`] to decide
+/// whether it's trusted, then apply the trust-bucket policy. This is the
+/// signature gate and is deliberately *not* part of the [`SourceProvider`]
+/// seam — storage may vary, but the security policy must not. See plan §9.5.
+///
+/// Returns `(body, source_loc, needs_signing)`.
+fn apply_boot_policy(unit: &SourceUnit) -> Result<(String, SourceLoc, bool), LoadError> {
+    let loc = unit.source_loc;
+    let boot = classify(&unit.raw, |body| {
         // Hashing uses a throwaway interner so the main session isn't
         // polluted before parsing succeeds.
         let mut tmp = Symbols::new();
@@ -321,12 +437,10 @@ fn load_source(path: &Path) -> Result<(String, SourceLoc, bool), LoadError> {
     });
 
     match (boot, loc) {
-        (BootResult::Verified { body, .. }, _) => {
-            Ok((body.to_string(), loc, false))
-        }
+        (BootResult::Verified { body, .. }, _) => Ok((body.to_string(), loc, false)),
         (BootResult::Unverified { body: _ }, SourceLoc::Store) => {
             Err(LoadError::UnsignedInStore(
-                path.to_owned(),
+                unit.display_path.clone(),
                 "files under ~/.rsl/store must carry a verified header",
             ))
         }
@@ -335,12 +449,14 @@ fn load_source(path: &Path) -> Result<(String, SourceLoc, bool), LoadError> {
             Ok((body.to_string(), loc, true))
         }
         (BootResult::Tampered { reason }, _) => {
-            Err(LoadError::Tampered(path.to_owned(), reason.to_string()))
+            Err(LoadError::Tampered(unit.display_path.clone(), reason.to_string()))
         }
         // `SourceLoc::Dylib` is set only by the explicit dylib branch in
-        // `load_graph`, which never calls `load_source`. Unreachable in
+        // `load_graph`, which never reads through a provider. Unreachable in
         // practice; an explicit branch keeps the match exhaustive.
-        (_, SourceLoc::Dylib) => unreachable!("load_source called for SourceLoc::Dylib"),
+        (_, SourceLoc::Dylib) => {
+            unreachable!("apply_boot_policy called for SourceLoc::Dylib")
+        }
     }
 }
 
@@ -356,6 +472,7 @@ fn resolve_import(
     importer_path: &Path,
     path: &rsl_syntax::ast::ImportPath,
     syms: &Symbols,
+    source: &dyn SourceProvider,
 ) -> Result<ResolvedTarget, LoadError> {
     if path.segments.is_empty() {
         return Err(LoadError::EmptyImportPath);
@@ -363,14 +480,17 @@ fn resolve_import(
     let segments: Vec<&str> = path.segments.iter().map(|s| syms.resolve(*s)).collect();
 
     match path.kind {
-        ImportPathKind::Relative => resolve_relative(importer_path, &segments),
-        ImportPathKind::Bare => resolve_bare(&segments),
+        ImportPathKind::Relative => resolve_relative(importer_path, &segments, source),
+        ImportPathKind::Bare => resolve_bare(&segments, source),
     }
 }
 
 /// `foo` → `~/.rsl/store/*/foo/v<latest>/lib.rsl` if exactly one match;
 /// errors otherwise. Also consults the picked package's `[dylib]` table.
-fn resolve_bare(segments: &[&str]) -> Result<ResolvedTarget, LoadError> {
+fn resolve_bare(
+    segments: &[&str],
+    source: &dyn SourceProvider,
+) -> Result<ResolvedTarget, LoadError> {
     // `import std.<x>` — the non-prelude standard library. These ship as
     // `libstd_<x>` cdylibs alongside the prelude crates but are NOT
     // auto-folded into every module (their names would collide with user
@@ -411,7 +531,7 @@ fn resolve_bare(segments: &[&str]) -> Result<ResolvedTarget, LoadError> {
     // `[dylib]`.
     if segments.len() == 1 {
         let lib = pick.path.join("lib.rsl");
-        if lib.exists() {
+        if source.source_exists(&lib) {
             return Ok(ResolvedTarget::Rsl(lib));
         }
         // No lib.rsl — consult [dylib] table in package.toml.
@@ -425,7 +545,7 @@ fn resolve_bare(segments: &[&str]) -> Result<ResolvedTarget, LoadError> {
         base.push(s);
     }
     let last = segments[segments.len() - 1];
-    resolve_filesystem(&base, last)
+    resolve_filesystem(&base, last, source)
 }
 
 /// `.foo.bar` from /a/b/c.rsl → /a/b/foo/bar.rsl OR /a/b/foo/bar/lib.rsl
@@ -434,6 +554,7 @@ fn resolve_bare(segments: &[&str]) -> Result<ResolvedTarget, LoadError> {
 pub fn resolve_relative(
     importer_path: &Path,
     segments: &[&str],
+    source: &dyn SourceProvider,
 ) -> Result<ResolvedTarget, LoadError> {
     let dir = importer_path
         .parent()
@@ -444,19 +565,24 @@ pub fn resolve_relative(
         base.push(seg);
     }
     let last = segments[segments.len() - 1];
-    resolve_filesystem(&base, last)
+    resolve_filesystem(&base, last, source)
 }
 
 /// Walk the four candidate locations for `<base>/<last>` in priority order:
-/// .rsl source first, dylib variants last.
-fn resolve_filesystem(base: &Path, last: &str) -> Result<ResolvedTarget, LoadError> {
+/// .rsl source first, dylib variants last. Source (`.rsl`) existence goes
+/// through the `SourceProvider` seam; dylib candidates stay filesystem-backed.
+fn resolve_filesystem(
+    base: &Path,
+    last: &str,
+    source: &dyn SourceProvider,
+) -> Result<ResolvedTarget, LoadError> {
     let as_file = base.join(format!("{}.rsl", last));
-    if as_file.exists() {
-        return Ok(ResolvedTarget::Rsl(canonicalize_lenient(&as_file)));
+    if source.source_exists(&as_file) {
+        return Ok(ResolvedTarget::Rsl(source.canonicalize_source(&as_file)));
     }
     let as_dir = base.join(last).join("lib.rsl");
-    if as_dir.exists() {
-        return Ok(ResolvedTarget::Rsl(canonicalize_lenient(&as_dir)));
+    if source.source_exists(&as_dir) {
+        return Ok(ResolvedTarget::Rsl(source.canonicalize_source(&as_dir)));
     }
     let as_libdy = base.join(format!("{}{}.{}", DYLIB_PREFIX, last, DYLIB_EXT));
     if as_libdy.exists() {
@@ -621,4 +747,21 @@ fn placeholder_module() -> LoadedModule {
 
 fn canonicalize_lenient(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Lexical path normalization (no filesystem access): fold `.` away and pop
+/// on `..`. Used by [`MemSourceProvider`] so in-memory keys line up the way
+/// the filesystem provider's canonicalization would.
+fn normalize_source_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }

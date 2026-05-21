@@ -22,7 +22,7 @@ use crate::driver::{
     gather_stdlib, validate_exports,
 };
 use crate::metrics::PipelineMetrics;
-use crate::module_loader::{load_graph, ModuleGraph};
+use crate::module_loader::{load_graph, FsSourceProvider, ModuleGraph};
 use crate::session::{Artifacts, SessionConfig};
 
 /// Tiered process exit codes (Phase 4): the caller can distinguish a
@@ -88,6 +88,7 @@ impl Stage for LoadStage {
             &mut cx.art.syms,
             &target,
             !cx.cfg.no_prelude,
+            &FsSourceProvider,
         ) {
             Ok(mut g) => {
                 // Load diagnostics are rendered together with the static
