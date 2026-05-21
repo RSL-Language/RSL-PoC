@@ -821,7 +821,7 @@ mod tests {
     #[test]
     fn lowers_int_literal() {
         let syms = Symbols::new();
-        let mut lw = Lowerer::new(&syms);
+        let mut lw = Lowerer::new(ModuleId(0), &syms, None);
         let r = lw.lower_expr(&expr(ExprKind::Int(42))).expect("lowers");
         assert!(matches!(r.kind, r::RExprKind::Int(42)));
     }
@@ -829,7 +829,7 @@ mod tests {
     #[test]
     fn lowers_binary() {
         let syms = Symbols::new();
-        let mut lw = Lowerer::new(&syms);
+        let mut lw = Lowerer::new(ModuleId(0), &syms, None);
         let e = expr(ExprKind::Binary {
             op: rsl_syntax::ast::BinOp::Add,
             lhs: Box::new(expr(ExprKind::Int(1))),
@@ -843,7 +843,7 @@ mod tests {
     fn path_resolves_to_local_when_in_scope() {
         let mut syms = Symbols::new();
         let n = syms.intern("x");
-        let mut lw = Lowerer::new(&syms);
+        let mut lw = Lowerer::new(ModuleId(0), &syms, None);
         let slot = lw.declare(n);
         let r = lw.lower_expr(&expr(ExprKind::Path(n))).expect("lowers");
         assert!(matches!(r.kind, r::RExprKind::Local(s) if s == slot));
@@ -853,13 +853,9 @@ mod tests {
     fn path_falls_back_to_module_item_when_unbound() {
         let mut syms = Symbols::new();
         let n = syms.intern("foo");
-        let lw = {
-            let mut lw = Lowerer::new(&syms);
-            lw.bindings = Vec::new();
-            lw
-        };
-        // `foo` is not in scope — should lower as a module item ref.
-        let mut lw = lw;
+        // Fresh lowerer starts with an empty top frame, so `foo` is not in
+        // scope — should lower as a module item ref.
+        let mut lw = Lowerer::new(ModuleId(0), &syms, None);
         let r = lw.lower_expr(&expr(ExprKind::Path(n))).expect("lowers");
         assert!(matches!(r.kind, r::RExprKind::ModuleItem { .. }));
     }
