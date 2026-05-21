@@ -704,6 +704,15 @@ impl<'a> InferCx<'a> {
         args: &[Arg],
         span: Span,
     ) -> Ty {
+        // A path receiver may name a type / module / enum (associated fn,
+        // variant constructor, module-qualified call) rather than a value;
+        // those branches below don't synth it. Record it as `Unit` up front
+        // so the `TyTable` stays complete for the borrow checker — the
+        // instance-method path re-synths a value receiver and overwrites this
+        // with its real type. Matches the prior silently-defaulted behavior.
+        if let ExprKind::Path(_) = &receiver.kind {
+            self.record(receiver.id, Ty::Unit);
+        }
         // Cross-module call dispatched through an import alias
         // (`mod_alias.method(...)`) — defer to runtime.
         if let ExprKind::Path(p) = &receiver.kind {
@@ -1641,7 +1650,15 @@ impl<'a> InferCx<'a> {
         // but defer the actual signature check until cross-module def-table
         // landing in P5.
         let name = match &callee.kind {
-            ExprKind::Path(s) => *s,
+            ExprKind::Path(s) => {
+                // The callee of a direct call is a function item / builtin /
+                // constructor (or a bound callable) — never a borrowable
+                // owned value. Record it as `Unit` so the `TyTable` is
+                // complete for the borrow checker, preserving the prior
+                // (silently-defaulted) move/copy behavior exactly.
+                self.record(callee.id, Ty::Unit);
+                *s
+            }
             ExprKind::Field { base, .. } => {
                 // `m.f(args)` — defer signature check.
                 let _ = self.synth_expr(base);
@@ -1993,6 +2010,14 @@ impl<'a> InferCx<'a> {
     }
 
     fn synth_field(&mut self, base: &Expr, name: SymbolId, span: Span) -> Ty {
+        // A path base may name a type / module / enum (`Enum.Variant` unit
+        // access, `module_alias.member`) rather than a value; those branches
+        // don't synth it. Record it as `Unit` up front so the `TyTable` stays
+        // complete for the borrow checker — the struct-field path below
+        // re-synths a value base and overwrites this with its real type.
+        if let ExprKind::Path(_) = &base.kind {
+            self.record(base.id, Ty::Unit);
+        }
         // Cross-module member access via `module_alias.member` — defer the
         // member-type check to runtime / cross-module pass. The base is a
         // plain Path whose name is a known import alias.

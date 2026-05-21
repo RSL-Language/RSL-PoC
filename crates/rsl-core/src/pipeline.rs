@@ -142,15 +142,23 @@ impl Stage for StaticCheckStage {
                 &imported.items,
                 &imported.lets,
             );
+            // Borrow-check only a cleanly-typed module: its `TyTable` /
+            // `RegionTable` are then complete, letting the borrow checker
+            // hard-error on missing metadata instead of silently defaulting.
+            // A type-error'd module already fails on its type diagnostics, and
+            // running the borrow checker over its partial tables is unsound.
+            let module_clean = outcome.diags.is_empty();
             cx.art.diags.append(&mut outcome.diags);
-            rsl_borrow::check(
-                &module.ast,
-                &outcome.table,
-                &outcome.region_table,
-                &outcome.defs,
-                &cx.art.syms,
-                &mut cx.art.diags,
-            );
+            if module_clean {
+                rsl_borrow::check(
+                    &module.ast,
+                    &outcome.table,
+                    &outcome.region_table.checked(),
+                    &outcome.defs,
+                    &cx.art.syms,
+                    &mut cx.art.diags,
+                );
+            }
             outcomes.push(Some(outcome));
         }
         cx.art.outcomes = outcomes;

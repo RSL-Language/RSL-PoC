@@ -15,7 +15,7 @@ use rsl_syntax::ast::{
 use rsl_syntax::{Span, SymbolId, Symbols};
 use rsl_types::defs::DefMap;
 use rsl_types::place::{place_from_expr, Place as AstPlace};
-use rsl_types::regions::RegionTable;
+use rsl_types::regions::CheckedRegions;
 use rsl_types::ty::{GenericTyArg, Region, Ty};
 use rsl_types::TyTable;
 
@@ -32,12 +32,12 @@ pub struct MutabilityError {
 
 /// Lower a whole module. Returns the MIR plus the mutability-error side
 /// table.
-pub fn lower_module(
+pub fn lower_module<'a>(
     module: &Module,
-    table: &TyTable,
-    regions: &RegionTable,
-    defs: &DefMap,
-    syms: &Symbols,
+    table: &'a TyTable,
+    regions: CheckedRegions<'a>,
+    defs: &'a DefMap,
+    syms: &'a Symbols,
 ) -> (Mir, Vec<MutabilityError>) {
     let mut lx = Lowerer {
         table,
@@ -76,7 +76,7 @@ pub fn lower_module(
 
 struct Lowerer<'a> {
     table: &'a TyTable,
-    regions: &'a RegionTable,
+    regions: CheckedRegions<'a>,
     defs: &'a DefMap,
     syms: &'a Symbols,
     mir: Mir,
@@ -402,10 +402,10 @@ impl<'a> Lowerer<'a> {
         if matches!(kind, BorrowKind::Mut) {
             self.check_mutable(fl, &place, e.span, "E0596");
         }
-        let region = self
-            .regions
-            .node_region(e.id)
-            .unwrap_or(Region::Erased);
+        // A `&e` / `&mut e` node always has a region recorded by the type
+        // checker (it runs only on cleanly-typed modules); a miss is an
+        // internal bug, not a `Region::Erased` to swallow.
+        let region = self.regions.required_region(e.id);
         let loan = fl.mint_loan();
         let t = fl.temp(self.node_ty(e.id), e.span);
         fl.push_assign(
@@ -786,8 +786,17 @@ impl<'a> Lowerer<'a> {
         Some(self.convert_place(fl, &ap))
     }
 
+    /// Type of an expression node the type checker is guaranteed to have
+    /// recorded (the borrow checker runs only on cleanly-typed modules). A
+    /// miss is a type-checker completeness bug, surfaced loudly rather than
+    /// silently defaulting to `Ty::Unit`.
     fn node_ty(&self, node: rsl_syntax::ast::NodeId) -> Ty {
-        self.table.get(node).cloned().unwrap_or(Ty::Unit)
+        self.table.get(node).cloned().unwrap_or_else(|| {
+            panic!(
+                "internal: borrow checker queried untyped node {node:?}; the \
+                 type checker must record a type for every node it accepts"
+            )
+        })
     }
 
     fn resolve_nodety(&self, nty: &NodeTy) -> Ty {

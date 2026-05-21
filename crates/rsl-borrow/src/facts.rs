@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use polonius_engine::{AllFacts, Algorithm, FactTypes, Output};
 use rsl_syntax::{Span, SymbolId};
-use rsl_types::regions::{RegionConstraint, RegionTable};
+use rsl_types::regions::{CheckedRegions, RegionConstraint};
 use rsl_types::ty::Region;
 
 use crate::mir::{
@@ -94,16 +94,16 @@ pub struct BodyAnalysis {
 }
 
 /// Analyse every body in the module.
-pub fn analyze(mir: &Mir, regions: &RegionTable) -> Vec<BodyAnalysis> {
+pub fn analyze(mir: &Mir, regions: CheckedRegions) -> Vec<BodyAnalysis> {
     // All declared placeholders, across every function (sound超集).
     let placeholders: Vec<Region> = regions
-        .fn_regions
+        .fn_regions()
         .values()
         .flat_map(|fr| fr.placeholders.iter().copied())
         .collect();
     mir.bodies
         .iter()
-        .map(|b| analyze_body(b, &regions.constraints, &placeholders))
+        .map(|b| analyze_body(b, regions.constraints(), &placeholders))
         .collect()
 }
 

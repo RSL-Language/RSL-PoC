@@ -11,7 +11,7 @@
 use rsl_syntax::ast::Module;
 use rsl_syntax::{Diagnostic, Symbols};
 use rsl_types::defs::DefMap;
-use rsl_types::regions::RegionTable;
+use rsl_types::regions::CheckedRegions;
 use rsl_types::TyTable;
 
 use crate::facts::{self, AccessKind};
@@ -24,11 +24,12 @@ pub type BorrowDiagnostic = Diagnostic;
 pub fn check(
     module: &Module,
     table: &TyTable,
-    regions: &RegionTable,
+    regions: &CheckedRegions,
     defs: &DefMap,
     syms: &Symbols,
     diags: &mut Vec<BorrowDiagnostic>,
 ) {
+    let regions = *regions;
     let (mir, mut_errors) = lower::lower_module(module, table, regions, defs, syms);
     let analyses = facts::analyze(&mir, regions);
 
