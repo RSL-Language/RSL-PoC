@@ -188,6 +188,21 @@ enum ResolvedMethod<'f> {
     Fn(&'f FnDef),
 }
 
+/// The execution tier chosen for one function call. Computed once by
+/// [`TreeWalk::select_call_tier`], then run by `call_fn`. A `Copy`/reference
+/// value — no allocation, no dynamic dispatch on the hot path.
+enum CallTier<'f> {
+    /// Dylib FFI free function (positional-only uniform wrapper).
+    Dylib(super::ffi::DylibFnEntry),
+    /// RIR walker — the JIT is attempted first inside.
+    Rir(&'f rsl_ir::resolved::RFunction),
+    /// Bytecode VM chunk.
+    Chunk(&'f Chunk),
+    /// AST tree-walk: named args, parameter defaults, programs with `Drop`
+    /// types, or functions the lowering pass didn't cover.
+    Ast,
+}
+
 impl<'a> TreeWalk<'a> {
     pub fn new(
         modules: Vec<ModuleSlot<'a>>,
@@ -361,57 +376,98 @@ impl<'a> TreeWalk<'a> {
         args: Vec<(Option<SymbolId>, Value)>,
         module_bindings: Option<StdHashMap<SymbolId, crate::treewalk::value::ValueCell>>,
     ) -> Result<Value, TreeWalkError> {
-        // Dylib intercept — if this module advertises `f.name` as an FFI
-        // entry, route through the FFI shim rather than executing the
-        // panic-stub AST body. Dylib functions get only positional values.
+        match self.select_call_tier(f, home, &args) {
+            CallTier::Dylib(entry) => self.run_dylib_call(entry, args),
+            CallTier::Rir(rf) => {
+                let argv: Vec<Value> = args.into_iter().map(|(_, v)| v).collect();
+                self.run_rir_or_jit(rf, argv, home)
+            }
+            CallTier::Chunk(chunk) => {
+                let argv: Vec<Value> = args.into_iter().map(|(_, v)| v).collect();
+                self.run_chunk(chunk, argv, home)
+            }
+            CallTier::Ast => self.run_ast_call(f, home, args, module_bindings),
+        }
+    }
+
+    /// Pick the execution tier for a call. Order (unchanged): dylib FFI →
+    /// (positional &amp; no-Drop &amp; lowered) RIR → (positional) bytecode VM →
+    /// AST. The dylib named-argument rejection is deferred to
+    /// [`Self::run_dylib_call`], matching the historical behavior.
+    fn select_call_tier<'s>(
+        &'s self,
+        f: &FnDef,
+        home: ModuleId,
+        args: &[(Option<SymbolId>, Value)],
+    ) -> CallTier<'s> {
         let slot = &self.modules[home.0 as usize];
         if let Some(entry) = slot.dylib_fns.get(&f.name).copied() {
-            if args.iter().any(|(name, _)| name.is_some()) {
-                return Err(TreeWalkError::Type(
-                    "dylib functions do not accept named arguments".into(),
-                ));
-            }
-            let positional: Vec<Value> = args.into_iter().map(|(_, v)| v).collect();
-            return crate::treewalk::ffi::invoke(entry, positional, self.syms)
-                .map_err(|e| TreeWalkError::Type(format!("dylib call: {}", e)));
+            return CallTier::Dylib(entry);
         }
-
-        // Phase 2 / Phase 4: positional, arity-matched calls dispatch
-        // to the RIR walker first (its slot-frame + tree-walk turned out
-        // empirically faster than the bytecode VM on the shared subset
-        // — confirmed by same-session A/B), with the bytecode VM as the
-        // fallback for functions the lowering pass didn't cover. Both
-        // tiers require no `Drop` types in scope.
-        if f.params.len() == args.len() && args.iter().all(|(name, _)| name.is_none())
-        {
+        // RIR/bytecode require positional, arity-matched calls. RIR also
+        // requires no `Drop` types in scope; bytecode covers the rest of the
+        // positional cases (no-Drop-but-unlowered, or Drop present).
+        let positional =
+            f.params.len() == args.len() && args.iter().all(|(name, _)| name.is_none());
+        if positional {
             if self.droppable_types.is_empty() {
                 if let Some(&fi) = self.r_functions.get(&(home.0, f.id.0)) {
-                    let rf =
-                        &self.r_modules[home.0 as usize].funcs[fi as usize];
-                    let argv: Vec<Value> =
-                        args.into_iter().map(|(_, v)| v).collect();
-                    // Phase 6: try the JIT first. `try_compile` is a
-                    // single lookup once the function has been seen
-                    // (blacklisted or cached); the hot path for an
-                    // int-only function bypasses the walker entirely.
-                    if let Some(entry) =
-                        self.jit.try_compile(home, rf, self.syms)
-                    {
-                        if let Some(v) =
-                            crate::jit::JitState::invoke(entry, &argv)
-                        {
-                            return Ok(v);
-                        }
-                    }
-                    return self.run_rfunction(rf, argv, home);
+                    return CallTier::Rir(
+                        &self.r_modules[home.0 as usize].funcs[fi as usize],
+                    );
                 }
             }
             if let Some(chunk) = self.chunks.get(&(home.0, f.id.0)) {
-                let argv: Vec<Value> = args.into_iter().map(|(_, v)| v).collect();
-                return self.run_chunk(chunk, argv, home);
+                return CallTier::Chunk(chunk);
             }
         }
+        CallTier::Ast
+    }
 
+    /// Dylib FFI free-function call. Dylib functions take only positional
+    /// values; named arguments are rejected here.
+    fn run_dylib_call(
+        &self,
+        entry: super::ffi::DylibFnEntry,
+        args: Vec<(Option<SymbolId>, Value)>,
+    ) -> Result<Value, TreeWalkError> {
+        if args.iter().any(|(name, _)| name.is_some()) {
+            return Err(TreeWalkError::Type(
+                "dylib functions do not accept named arguments".into(),
+            ));
+        }
+        let positional: Vec<Value> = args.into_iter().map(|(_, v)| v).collect();
+        crate::treewalk::ffi::invoke(entry, positional, self.syms)
+            .map_err(|e| TreeWalkError::Type(format!("dylib call: {}", e)))
+    }
+
+    /// RIR tier: try the JIT first (a single lookup once the function has
+    /// been seen — the hot path for an int-only fn bypasses the walker), then
+    /// fall back to the RIR walker when the JIT can't or won't run it.
+    fn run_rir_or_jit(
+        &self,
+        rf: &rsl_ir::resolved::RFunction,
+        argv: Vec<Value>,
+        home: ModuleId,
+    ) -> Result<Value, TreeWalkError> {
+        if let Some(entry) = self.jit.try_compile(home, rf, self.syms) {
+            if let Some(v) = crate::jit::JitState::invoke(entry, &argv) {
+                return Ok(v);
+            }
+        }
+        self.run_rfunction(rf, argv, home)
+    }
+
+    /// AST tier: resolve named + positional arguments (and parameter
+    /// defaults) into a fresh scope, then tree-walk the body. The general
+    /// path — handles everything the fast tiers don't.
+    fn run_ast_call(
+        &self,
+        f: &FnDef,
+        home: ModuleId,
+        args: Vec<(Option<SymbolId>, Value)>,
+        module_bindings: Option<StdHashMap<SymbolId, crate::treewalk::value::ValueCell>>,
+    ) -> Result<Value, TreeWalkError> {
         // Resolve named + positional arguments into per-parameter slots.
         let n = f.params.len();
         let mut slots: Vec<Option<Value>> = (0..n).map(|_| None).collect();
