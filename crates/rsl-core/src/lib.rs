@@ -15,6 +15,7 @@ pub mod module_loader;
 pub mod pipeline;
 pub mod runtime_slots;
 pub mod session;
+pub mod signer;
 pub mod source_loc;
 pub mod sourcemap;
 

@@ -13,8 +13,7 @@
 use std::time::Instant;
 
 use rsl_jit::{TreeWalk, TreeWalkBuiltins};
-use rsl_syntax::{ast_hash, ModuleId};
-use rsl_crypto::{sign_and_rewrite, AstHash};
+use rsl_syntax::ModuleId;
 
 use crate::diag_render::render;
 use crate::driver::{
@@ -200,11 +199,8 @@ impl Stage for SigningStage {
         let graph = cx.art.graph.as_ref().expect("graph loaded");
         for module in &graph.modules {
             if module.needs_signing {
-                let h = ast_hash(&module.ast, &cx.art.syms);
-                let body = cx.art.sources.source(module.file).to_string();
-                if let Err(e) =
-                    sign_and_rewrite(&module.path, &body, AstHash::from_bytes(h))
-                {
+                let body = cx.art.sources.source(module.file);
+                if let Err(e) = crate::signer::sign_source(&module.path, body) {
                     eprintln!(
                         "warning: could not sign {}: {}",
                         module.path.display(),

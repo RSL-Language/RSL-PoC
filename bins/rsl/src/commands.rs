@@ -140,27 +140,12 @@ fn sign_every_rsl(root: &Path) -> Result<()> {
                 continue;
             }
             let body = std::fs::read_to_string(&p)?;
-            // Strip an existing header to canonicalize the body, then hash
-            // + re-sign so the in-package signatures all carry the same
-            // pubkey (the local compiler.key).
-            let body_only = strip_existing_header(&body);
-            let mut tmp_syms = rsl_syntax::Symbols::new();
-            let outcome =
-                rsl_syntax::parse_module(body_only, rsl_syntax::FileId(u32::MAX), &mut tmp_syms);
-            let h = rsl_syntax::ast_hash(&outcome.module, &tmp_syms);
-            rsl_crypto::sign_and_rewrite(&p, body_only, rsl_crypto::AstHash::from_bytes(h))?;
+            // Canonicalize + (re)sign through the shared signer, so package
+            // signing and the pipeline's auto-sign produce identical headers.
+            rsl_core::signer::sign_source(&p, &body)?;
         }
     }
     Ok(())
-}
-
-fn strip_existing_header(body: &str) -> &str {
-    if let Some(rest) = body.strip_prefix("#!rsl/") {
-        if let Some(idx) = rest.find("---\n") {
-            return &rest[idx + 4..];
-        }
-    }
-    body
 }
 
 pub fn add_cmd(tar: Option<PathBuf>, git: Option<String>, tag: Option<String>) -> Result<ExitCode> {
